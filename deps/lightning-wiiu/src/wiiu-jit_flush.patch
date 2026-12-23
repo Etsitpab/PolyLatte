@@ -1,0 +1,25 @@
+--- a/lib/jit_ppc.c
++++ b/lib/jit_ppc.c
+@@ -2306,14 +2306,15 @@
+ void
+ jit_flush(void *fptr, void *tptr)
+ {
+-#if defined(__GNUC__)
+-    jit_word_t		f, t, s;
++    jit_uword_t		p, t;
+ 
+-    s = sysconf(_SC_PAGE_SIZE);
+-    f = (jit_word_t)fptr & -s;
+-    t = (((jit_word_t)tptr) + s - 1) & -s;
+-    __clear_cache((void *)f, (void *)t);
+-#endif
++    t = (jit_uword_t)tptr;
++    for (p = (jit_uword_t)fptr & ~(jit_uword_t)31; p < t; p += 32)
++	__asm__ __volatile__ ("dcbst 0,%0" : : "r"(p));
++    __asm__ __volatile__ ("sync" : : : "memory");
++    for (p = (jit_uword_t)fptr & ~(jit_uword_t)31; p < t; p += 32)
++	__asm__ __volatile__ ("icbi 0,%0" : : "r"(p));
++    __asm__ __volatile__ ("isync" : : : "memory");
+ }
+ 
+ void

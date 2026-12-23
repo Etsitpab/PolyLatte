@@ -13,6 +13,7 @@
  ***************************************************************************/
 
 #include <stdio.h>
+#include "../Gamecube/platform/wiiu/wiiu_paths.h"
 #include <stdlib.h>
 #include <string.h>
 #include "../gpulib/gpu.h"
@@ -221,11 +222,47 @@ unsigned short sSetMask = 0;
 unsigned long  lSetMask = 0;
 long           lLowerpart;
 
+
 #if defined(__GNUC__) && __GNUC__ >= 6
 #pragma GCC diagnostic ignored "-Wmisleading-indentation"
 #endif
 
+#ifdef __WIIU__
+#define drawPoly3F gx2_soft_drawPoly3F
+#define drawPoly4F gx2_soft_drawPoly4F
+#define drawPoly3G gx2_soft_drawPoly3G
+#define drawPoly4G gx2_soft_drawPoly4G
+#define drawPoly3FT gx2_soft_drawPoly3FT
+#define drawPoly4FT gx2_soft_drawPoly4FT
+#define drawPoly3GT gx2_soft_drawPoly3GT
+#define drawPoly4GT gx2_soft_drawPoly4GT
+#define DrawSoftwareSprite gx2_soft_DrawSoftwareSprite
+#define DrawSoftwareSpriteTWin gx2_soft_DrawSoftwareSpriteTWin
+#define DrawSoftwareSpriteMirror gx2_soft_DrawSoftwareSpriteMirror
+#define DrawSoftwareLineFlat gx2_soft_DrawSoftwareLineFlat
+#define DrawSoftwareLineShade gx2_soft_DrawSoftwareLineShade
+#define FillSoftwareArea gx2_soft_FillSoftwareArea
+#define FillSoftwareAreaTrans gx2_soft_FillSoftwareAreaTrans
+#endif
 #include "soft.c"
+#ifdef __WIIU__
+#undef drawPoly3F
+#undef drawPoly4F
+#undef drawPoly3G
+#undef drawPoly4G
+#undef drawPoly3FT
+#undef drawPoly4FT
+#undef drawPoly3GT
+#undef drawPoly4GT
+#undef DrawSoftwareSprite
+#undef DrawSoftwareSpriteTWin
+#undef DrawSoftwareSpriteMirror
+#undef DrawSoftwareLineFlat
+#undef DrawSoftwareLineShade
+#undef FillSoftwareArea
+#undef FillSoftwareAreaTrans
+#include "drawGX2_inc.c"
+#endif
 #include "prim.c"
 
 /////////////////////////////////////////////////////////////////////////////
@@ -264,6 +301,7 @@ void renderer_finish(void)
 
 void renderer_notify_res_change(uint32_t gdata)
 {
+ renderer_sync();
     if (gdata == 0xffffffff)
     {
         return;
@@ -280,7 +318,21 @@ void renderer_notify_scanout_change(int x, int y)
 #include "../gpulib/gpu_timing.h"
 extern const unsigned char cmd_lengths[256];
 
-int do_cmd_list(uint32_t *list, int list_len,
+
+
+static int do_cmd_list_impl(uint32_t *list, int list_len,
+ int *cycles_sum_out, int *cycles_last, int *last_cmd);
+
+#define LIST_EXR gpu.ex_regs
+int real_do_cmd_list(uint32_t *list, int list_len,
+ int *cycles_sum_out, int *cycles_last, int *last_cmd)
+{
+	int used = do_cmd_list_impl(list, list_len,
+		cycles_sum_out, cycles_last, last_cmd);
+	return used;
+}
+
+static int do_cmd_list_impl(uint32_t *list, int list_len,
  int *cycles_sum_out, int *cycles_last, int *last_cmd)
 {
   int cpu_cycles_sum = 0, cpu_cycles = *cycles_last;
@@ -302,10 +354,8 @@ int do_cmd_list(uint32_t *list, int list_len,
     if (0x80 <= cmd && cmd < 0xe0)
       break; // image i/o, forward to upper layer
     else if ((cmd & 0xf8) == 0xe0)
-      gpu.ex_regs[cmd & 7] = GETLE32(list);
+      LIST_EXR[cmd & 7] = GETLE32(list);
 #endif
-
-    primTableJ[cmd]((void *)list);
 
     switch(cmd)
     {
@@ -400,11 +450,13 @@ int do_cmd_list(uint32_t *list, int list_len,
       case 0x78 ... 0x7B:
       case 0x7C ... 0x7F: gput_sum(cpu_cycles_sum, cpu_cycles, gput_sprite(16, 16)); break;
     }
+
+    primTableJ[cmd]((void *)list);
   }
 
 breakloop:
-  gpu.ex_regs[1] &= ~0x1ff;
-  gpu.ex_regs[1] |= lGPUstatusRet & 0x1ff;
+  LIST_EXR[1] &= ~0x1ff;
+  LIST_EXR[1] |= lGPUstatusRet & 0x1ff;
 
   *cycles_sum_out += cpu_cycles_sum;
   *cycles_last = cpu_cycles;
@@ -414,6 +466,8 @@ breakloop:
 
 void renderer_sync_ecmds(uint32_t *ecmds_)
 {
+  renderer_sync();
+  memcpy(gpu.scratch_ex_regs, gpu.ex_regs, sizeof gpu.ex_regs);
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
   // the funcs below expect LE
   uint32_t i, ecmds[8];
@@ -432,28 +486,40 @@ void renderer_sync_ecmds(uint32_t *ecmds_)
 
 void renderer_update_caches(int x, int y, int w, int h, int state_changed)
 {
+ renderer_sync();
+#ifdef __WIIU__
+ gx2_tex_invalidate_full(x, y, w, h);
+ { extern void wiiu_gx2gpu_upload_burst(int, int);
+   wiiu_gx2gpu_upload_burst(w, h); }
+#else
+ (void)x; (void)y; (void)w; (void)h; (void)state_changed;
+#endif
+}
+
+void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
+{
+#ifdef __WIIU__
+ if (gx2_r_enabled > 0) { gx2_vram_copy(sx, sy, dx, dy, w, h); return; }
+#endif
+ (void)sx; (void)sy;
+ renderer_update_caches(dx, dy, w, h, 0);
 }
 
 void renderer_flush_queues(void)
 {
+ renderer_sync();
 }
 
 void renderer_set_interlace(int enable, int is_odd)
 {
 }
 
-void renderer_sync(void)
-{
-}
-
-void renderer_notify_update_lace(int updated)
-{
-}
 
 #include "../gpulib/plugin_lib.h"
 
 void renderer_set_config(const struct rearmed_cbs *cbs)
 {
+ renderer_sync();
  iUseDither = cbs->gpu_peops.iUseDither;
  dwActFixes = cbs->gpu_peops.dwActFixes;
  if (cbs->pl_set_gpu_caps)
@@ -462,3 +528,12 @@ void renderer_set_config(const struct rearmed_cbs *cbs)
 }
 
 // vim:ts=2:shiftwidth=2:expandtab
+
+void renderer_sync(void) {}
+void renderer_notify_update_lace(int updated) { (void)updated; }
+
+int do_cmd_list(uint32_t *list, int list_len,
+ int *cycles_sum_out, int *cycles_last, int *last_cmd)
+{
+  return real_do_cmd_list(list, list_len, cycles_sum_out, cycles_last, last_cmd);
+}

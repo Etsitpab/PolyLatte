@@ -26,6 +26,14 @@
 #include "Gamecube/DEBUG.h"
 #include "Gamecube/wiiSXconfig.h"
 #include "psxcommon.h"
+#if defined(__WIIU__)
+extern unsigned long long OSGetSystemTime(void);
+typedef unsigned long long OSTime;
+extern unsigned long long wiiu_tb_now(void);
+extern unsigned long long wiiu_tb_us(unsigned long long dt);
+unsigned long long wiiu_rcsub_us[6];
+unsigned int wiiu_rcsub_n[6];
+#endif
 
 /******************************************************************************/
 
@@ -255,6 +263,20 @@ void psxRcntSet()
         if( countToUpdate < 0 )
         {
             psxNextCounter = 0;
+#ifdef __WIIU__
+            {
+                static unsigned int rcstarv_n, rcstarv_ep = ~0u;
+                extern volatile unsigned int wiiu_probe_epoch;
+                if (rcstarv_ep != wiiu_probe_epoch) { rcstarv_ep = wiiu_probe_epoch; rcstarv_n = 0; }
+                if (++rcstarv_n < 20 || (rcstarv_n % 8192) == 0)
+                    SysPrintf("[rcstarv] #%u rc%u el=%u cyc=%u tgt=%u rate=%u st=%u mode=%04x cycnow=%u\n",
+                          rcstarv_n, i,
+                          (u32)(psxNextsCounter - rcnts[i].cycleStart),
+                          rcnts[i].cycle, rcnts[i].target, rcnts[i].rate,
+                          rcnts[i].counterState, rcnts[i].mode & 0xffff,
+                          psxRegs.cycle);
+            }
+#endif
             break;
         }
 
@@ -358,6 +380,16 @@ static void scheduleRcntBase(void)
 void psxRcntUpdate()
 {
     u32 cycle, cycles_passed;
+#ifdef __WIIU__
+    extern unsigned long long wiiu_rcsub_us[6];
+    extern unsigned int wiiu_rcsub_n[6];
+    OSTime _t0 = wiiu_tb_now(), _t1;
+#define RCSUB(i) do { _t1 = wiiu_tb_now(); \
+	{ unsigned long long _d = (unsigned long long)wiiu_tb_us(_t1 - _t0); \
+	  wiiu_rcsub_us[i] += _d; if (_d > 2000) wiiu_rcsub_n[i]++; _t0 = _t1; } } while(0)
+#else
+#define RCSUB(i) do {} while(0)
+#endif
 
     cycle = psxRegs.cycle;
 
@@ -365,6 +397,7 @@ void psxRcntUpdate()
     cycles_passed = cycle - rcnts[0].cycleStart;
     while( cycles_passed >= rcnts[0].cycle )
     {
+        u32 prevStart = rcnts[0].cycleStart, prevCycle = rcnts[0].cycle;
         if (((rcnts[0].mode & 7) == (RcSyncModeEnable | Rc01UnblankReset) ||
              (rcnts[0].mode & 7) == (RcSyncModeEnable | Rc01UnblankReset2))
             && cycles_passed > lineCycles())
@@ -377,19 +410,59 @@ void psxRcntUpdate()
             psxRcntReset( 0 );
 
         cycles_passed = cycle - rcnts[0].cycleStart;
+        if (rcnts[0].cycleStart == prevStart && rcnts[0].cycle == prevCycle)
+        {
+#ifdef __WIIU__
+            SysPrintf("[rcfix] rc0 dead reset: st=%u mode=%04x tgt=%u rate=%u el=%u cyc=%u\n",
+                  rcnts[0].counterState, rcnts[0].mode & 0xffff,
+                  rcnts[0].target, rcnts[0].rate, cycles_passed, cycle);
+#endif
+            rcnts[0].cycleStart = cycle;
+            rcnts[0].cycle = 0x10000u * (rcnts[0].rate ? rcnts[0].rate : 1);
+            break;
+        }
     }
+    RCSUB(0);
 
     // rcnt 1.
     while( cycle - rcnts[1].cycleStart >= rcnts[1].cycle )
     {
+        u32 prevStart = rcnts[1].cycleStart, prevCycle = rcnts[1].cycle;
         psxRcntReset( 1 );
+        if (rcnts[1].cycleStart == prevStart && rcnts[1].cycle == prevCycle)
+        {
+#ifdef __WIIU__
+            SysPrintf("[rcfix] rc1 dead reset: st=%u mode=%04x tgt=%u rate=%u el=%u cyc=%u\n",
+                  rcnts[1].counterState, rcnts[1].mode & 0xffff,
+                  rcnts[1].target, rcnts[1].rate,
+                  (u32)(cycle - rcnts[1].cycleStart), cycle);
+#endif
+            rcnts[1].cycleStart = cycle;
+            rcnts[1].cycle = 0x10000u * (rcnts[1].rate ? rcnts[1].rate : 1);
+            break;
+        }
     }
+    RCSUB(1);
 
     // rcnt 2.
     while( cycle - rcnts[2].cycleStart >= rcnts[2].cycle )
     {
+        u32 prevStart = rcnts[2].cycleStart, prevCycle = rcnts[2].cycle;
         psxRcntReset( 2 );
+        if (rcnts[2].cycleStart == prevStart && rcnts[2].cycle == prevCycle)
+        {
+#ifdef __WIIU__
+            SysPrintf("[rcfix] rc2 dead reset: st=%u mode=%04x tgt=%u rate=%u el=%u cyc=%u\n",
+                  rcnts[2].counterState, rcnts[2].mode & 0xffff,
+                  rcnts[2].target, rcnts[2].rate,
+                  (u32)(cycle - rcnts[2].cycleStart), cycle);
+#endif
+            rcnts[2].cycleStart = cycle;
+            rcnts[2].cycle = 0x10000u * (rcnts[2].rate ? rcnts[2].rate : 1);
+            break;
+        }
     }
+    RCSUB(2);
 
     // rcnt base.
     if( cycle - rcnts[3].cycleStart >= rcnts[3].cycle )
@@ -404,7 +477,14 @@ void psxRcntUpdate()
             //GPU_vBlank( 1, 0 );
             setIrq( 0x01 );
 
+#ifdef __WIIU__
+            { extern unsigned long long wiiu_lace_us;
+              OSTime _l0 = wiiu_tb_now();
+              gpuPtr->updateLace();
+              wiiu_lace_us += (unsigned long long)wiiu_tb_us(wiiu_tb_now() - _l0); }
+#else
             gpuPtr->updateLace();
+#endif
             SysUpdate();
 
             if (lightGun == LIGHTGUN_JUST){
@@ -459,13 +539,23 @@ void psxRcntUpdate()
 
         scheduleRcntBase();
     }
+    RCSUB(3);
 
     if ((cycle - rcnts[4].cycleStart) >= rcnts[4].cycle) {
+#ifdef __WIIU__
+        extern unsigned long long wiiu_spuasync_us;
+        OSTime _s0 = wiiu_tb_now();
         SPU_async(cycle, 1, Config.PsxType);
+        wiiu_spuasync_us += (unsigned long long)wiiu_tb_us(wiiu_tb_now() - _s0);
+#else
+        SPU_async(cycle, 1, Config.PsxType);
+#endif
         psxRcntReset(4);
     }
 
     psxRcntSet();
+    RCSUB(4);
+#undef RCSUB
 
 //#ifndef NDEBUG
 //    DebugVSync();

@@ -22,6 +22,7 @@
 */
 
 #include <assert.h>
+#include "Gamecube/platform/wiiu/wiiu_paths.h"
 #include "misc.h"
 #include "cdrom.h"
 #include "psxhw.h"
@@ -29,6 +30,7 @@
 #include "ppf.h"
 #include "gpu.h"
 #include "Gamecube/wiiSXconfig.h"
+#include "Gamecube/platform/wiiu/wiiu_freeze_site.h"
 #include "Gamecube/fileBrowser/fileBrowser-libfat.h"
 
 #include "dfsound/externals.h"
@@ -112,8 +114,12 @@ void mmssdd( char *b, char *p )
 static void events_restore(void)
 {
 	int i;
-	for (i = 0; i < PSXINT_COUNT; i++)
+	for (i = 0; i < PSXINT_COUNT; i++) {
+		if ((psxRegs.interrupt & (1u << i)) &&
+		    (s32)(psxRegs.intCycle[i].sCycle - psxRegs.cycle) < 0)
+			psxRegs.intCycle[i].sCycle = psxRegs.cycle;
 		event_cycles[i] = psxRegs.intCycle[i].sCycle + psxRegs.intCycle[i].cycle;
+	}
 
 	event_cycles[PSXINT_RCNT] = psxNextsCounter + psxNextCounter;
 	psxRegs.interrupt |=  1 << PSXINT_RCNT;
@@ -599,17 +605,22 @@ int SaveState() {
     /* fix the filename to %s.st%u format */
 	filename = malloc(1024);
 
-    #ifdef HW_RVL
+    #if defined(__WIIU__)
+        sprintf(filename, WS_SD_ROOT "/states/%s.st%u",
+                           CdromId, savestates_slot);
+    #elif defined(HW_RVL)
         sprintf(filename, "%s%s%s.st%u",(saveStateDevice==SAVESTATEDEVICE_USB)?"usb:":"sd:",
                            statespath, CdromId, savestates_slot);
     #else
         sprintf(filename, "sd:%s%s.st%u", statespath, CdromId, savestates_slot);
     #endif
 
+	FS_TAG_SET(FS_SITE_SAVEIO);
 	f = gzopen(filename, "wb");
     free(filename);
 
     if (!f) {
+  	    FS_TAG_CLR();
   	    return 0;
 	}
 
@@ -622,7 +633,7 @@ int SaveState() {
 	gzwrite(f, (void *)&Config.HLE, sizeof(bool));
 
 	pMem = (unsigned char *) malloc(128 * 96 * 3);
-	if (pMem == NULL) return -1;
+	if (pMem == NULL) { FS_TAG_CLR(); return -1; }
 	//gpuPtr->getScreenPic(pMem);
 	gzwrite(f, pMem, 128 * 96 * 3);
 	free(pMem);
@@ -672,6 +683,7 @@ int SaveState() {
 
 	continueRemovalThread();
     LoadingBar_showBar(1.0f, SAVE_STATE_MSG);
+	FS_TAG_CLR();
 	return 1; //ok
 }
 
@@ -687,17 +699,22 @@ int LoadState() {
 
     /* fix the filename to %s.st%u format */
 	filename = malloc(1024);
-    #ifdef HW_RVL
+    #if defined(__WIIU__)
+        sprintf(filename, WS_SD_ROOT "/states/%s.st%u",
+                           CdromId, savestates_slot);
+    #elif defined(HW_RVL)
         sprintf(filename, "%s%s%s.st%u",(saveStateDevice==SAVESTATEDEVICE_USB)?"usb:":"sd:",
                            statespath, CdromId, savestates_slot);
     #else
         sprintf(filename, "sd:%s%s.st%u", statespath, CdromId, savestates_slot);
     #endif
 
+	FS_TAG_SET(FS_SITE_SAVEIO);
 	f = gzopen(filename, "rb");
     free(filename);
 
     if (!f) {
+  	    FS_TAG_CLR();
   	    return 0;
 	}
 
@@ -708,7 +725,7 @@ int LoadState() {
     LoadingBar_showBar(0.10f, LOAD_STATE_MSG);
 
 
-	if (strncmp(PcsxHeader, header, sizeof(header))) { gzclose(f); return -1; }
+	if (strncmp(PcsxHeader, header, sizeof(header))) { gzclose(f); FS_TAG_CLR(); return -1; }
 
 	if (Config.HLE)
 		psxBiosInit();
@@ -750,6 +767,10 @@ int LoadState() {
 	// gpu VRAM load (load directly to save memory)
 	gzread(f, &psxVub[0], 1024 * iGPUHeight * 2);
 	gpuSyncPluginSR();
+#if defined(__WIIU__)
+	{ extern void wiiu_gx2gpu_state_restored(void);
+	  wiiu_gx2gpu_state_restored(); }
+#endif
 	LoadingBar_showBar(0.80f, LOAD_STATE_MSG);
 
 	// spu
@@ -776,21 +797,24 @@ int LoadState() {
 
     LoadingBar_showBar(1.0f, LOAD_STATE_MSG);
 
+	FS_TAG_CLR();
 	return 1;
 }
 
-int CheckState(char *file) {
+int CheckState(const char *file) {
 	gzFile f;
 	char header[32];
 
+	FS_TAG_SET(FS_SITE_SAVEIO);
 	f = gzopen(file, "rb");
-	if (f == NULL) return -1;
+	if (f == NULL) { FS_TAG_CLR(); return -1; }
 
 	psxCpu->Reset();
 
 	gzread(f, header, 32);
 
 	gzclose(f);
+	FS_TAG_CLR();
 
 	if (strncmp("STv4 PCSX", header, 9)) return -1;
 
@@ -838,7 +862,7 @@ int RecvPcsxInfo() {
 	NET_recvData(&Config.Cpu, sizeof(Config.Cpu), PSE_NET_BLOCKING);
 	if (tmp != Config.Cpu) {
 		psxCpu->Shutdown();
-#ifdef PSXREC
+#if defined(PSXREC) && !defined(__WIIU__)
 		if (Config.Cpu)
 			 psxCpu = &psxInt;
 		else psxCpu = &psxLightrec;

@@ -923,12 +923,11 @@ void psxCOP2() {
 }
 
 void psxBASIC(struct psxCP2Regs *regs) {
-	psxCP2BSC[_Rs_](regs);
+	(void)regs;
+	psxCP2BSC[_Rs_]();
 }
 
 void psxHLE() {
-//	psxHLEt[psxRegs.code & 0xffff]();
-//	psxHLEt[psxRegs.code & 0x07]();		// HDHOSHY experimental patch
     uint32_t hleCode = psxRegs.code & 0x03ffffff;
     if (hleCode >= (sizeof(psxHLEt) / sizeof(psxHLEt[0]))) {
         psxNULL();
@@ -1007,6 +1006,42 @@ static void intReset() {
 static void execI() {
 	u32 *code = Read_ICache(psxRegs.pc, FALSE);
 	psxRegs.code = ((code == NULL) ? 0 : SWAP32(*code));
+
+#ifdef __WIIU__
+	{
+		extern int wiiu_bioscall_trace;
+		if (wiiu_bioscall_trace &&
+		    (psxRegs.pc == 0xb0 || psxRegs.pc == 0xa0)) {
+			extern char *biosA0n[256];
+			extern char *biosB0n[256];
+			u32 f = psxRegs.GPR.n.t1 & 0xff;
+			int isb0 = (psxRegs.pc == 0xb0);
+			{
+				static int bn;
+				int skip = (isb0 && f == 0x0b);
+				if (!skip && bn < 20000) { bn++;
+				SysPrintf("[bios] %c0:%02x %s a0=%08x a1=%08x a2=%08x a3=%08x\n",
+					  isb0?'b':'a', f,
+					  isb0 ? biosB0n[f] : biosA0n[f],
+					  psxRegs.GPR.n.a0, psxRegs.GPR.n.a1,
+					  psxRegs.GPR.n.a2, psxRegs.GPR.n.a3);
+				if (f == 0x3f) {
+					u8 *s = (u8 *)psxM + (psxRegs.GPR.n.a0 & 0x1fffff);
+					SysPrintf("  puts: \"%.72s\"\n", s); }
+				}
+			}
+		}
+	}
+	{
+		extern int wiiu_cardhle;
+		if (wiiu_cardhle && Config.HLE == BIOS_USER_DEFINED &&
+		    (psxRegs.pc == 0xb0 || psxRegs.pc == 0xa0)) {
+			extern int wiiu_card_bioscall(void);
+			if (wiiu_card_bioscall())
+				return;
+		}
+	}
+#endif
 
 	debugI();
 

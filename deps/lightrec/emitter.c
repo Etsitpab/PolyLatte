@@ -1431,6 +1431,103 @@ static void rec_store_io(struct lightrec_cstate *cstate,
 				rec_io_mask(cstate->state), false);
 }
 
+static void dhw_check_join(struct regcache *reg_cache,
+			   const struct block *block, u16 offset,
+			   struct native_register *snap, const char *what)
+{
+	static const struct block *last_reported;
+	int slot = lightrec_regcache_diff(reg_cache, snap);
+
+	if (slot >= 0 && last_reported != block) {
+		last_reported = block;
+#ifdef __WIIU__
+		extern void SysPrintf(const char *fmt, ...);
+#else
+		pr_warn("[dhwrc] %s join mismatch pc=%08x off=%u slot=%d\n",
+			what, block->pc, offset, slot);
+#endif
+	}
+}
+
+static void rec_store_io_guarded(struct lightrec_cstate *cstate,
+				 const struct block *block, u16 offset,
+				 jit_code_t code, jit_code_t swap_code)
+{
+	const struct lightrec_state *state = cstate->state;
+	struct regcache *reg_cache = cstate->reg_cache;
+	struct opcode *op = &block->opcode_list[offset];
+	jit_state_t *_jit = block->_jit;
+	union code c = op->c;
+	jit_node_t *to_fb, *to_end;
+	u32 learned = 0x1f800000 | LIGHTREC_FLAGS_GET_IO_ADDR(op->flags);
+	bool load_delay = op_flag_load_delay(op->flags) && !cstate->no_load_delay;
+	struct native_register *snap;
+	s8 cw;
+	u8 rs, idx, offr, rt, src_reg, r1, zero = 0, tmp = 0;
+
+	jit_note(__FILE__, __LINE__);
+
+	r1 = lightrec_alloc_reg(reg_cache, _jit, JIT_R1);
+
+	rs = lightrec_alloc_reg_in(reg_cache, _jit, c.i.rs, 0);
+	idx = lightrec_alloc_reg_temp(reg_cache, _jit);
+
+	offr = lightrec_alloc_reg_temp_with_value(reg_cache, _jit,
+						  (intptr_t)state->offset_io);
+	cw = lightrec_get_reg_with_value(reg_cache,
+					 (intptr_t) state->c_wrapper);
+	if (cw < 0) {
+		cw = lightrec_alloc_reg_temp(reg_cache, _jit);
+		jit_ldxi(cw, LIGHTREC_REG_STATE, lightrec_offset(c_wrapper));
+		lightrec_temp_set_value(reg_cache, cw,
+					(intptr_t) state->c_wrapper);
+	}
+
+	if (load_delay)
+		zero = lightrec_alloc_reg_in(reg_cache, _jit, 0, 0);
+
+	rt = lightrec_alloc_reg_in(reg_cache, _jit, c.i.rt, 0);
+	src_reg = rt;
+	if (is_big_endian() && swap_code && c.i.rt)
+		tmp = lightrec_alloc_reg_temp(reg_cache, _jit);
+
+	jit_addi(idx, rs, (s16)c.i.imm);
+	jit_andi(idx, idx, 0x1fffffff);
+
+	lightrec_clean_reg_if_loaded(reg_cache, _jit, c.i.rs, false);
+	lightrec_clean_reg_if_loaded(reg_cache, _jit, c.i.rt, false);
+
+	to_fb = jit_bnei(idx, learned);
+
+	jit_andi(idx, idx, rec_io_mask(state));
+	jit_addr(idx, idx, offr);
+	if (tmp) {
+		jit_new_node_ww(swap_code, tmp, rt);
+		src_reg = tmp;
+	}
+	jit_new_node_www(code, 0, idx, src_reg);
+
+	if (tmp)
+		lightrec_free_reg(reg_cache, tmp);
+	lightrec_free_reg(reg_cache, rt);
+	lightrec_free_reg(reg_cache, idx);
+	lightrec_free_reg(reg_cache, offr);
+	lightrec_free_reg(reg_cache, rs);
+	lightrec_free_reg(reg_cache, cw);
+	if (load_delay)
+		lightrec_free_reg(reg_cache, zero);
+	lightrec_free_reg(reg_cache, r1);
+
+	to_end = jit_b();
+
+	snap = lightrec_regcache_enter_branch(reg_cache);
+	jit_patch(to_fb);
+	rec_io(cstate, block, offset, true, false);
+	dhw_check_join(reg_cache, block, offset, snap, "store");
+	lightrec_regcache_leave_branch(reg_cache, snap);
+	jit_patch(to_end);
+}
+
 static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 					   const struct block *block,
 					   u16 offset, jit_code_t code,
@@ -1659,7 +1756,11 @@ static void rec_store(struct lightrec_cstate *state,
 		}
 		break;
 	case LIGHTREC_IO_DIRECT_HW:
-		rec_store_io(state, block, offset, code, swap_code);
+		if (flags & LIGHTREC_IO_ADDR_MASK)
+			rec_store_io_guarded(state, block, offset,
+					     code, swap_code);
+		else
+			rec_store_io(state, block, offset, code, swap_code);
 		break;
 	default:
 		rec_io(state, block, offset, true, false);
@@ -1814,6 +1915,125 @@ static void rec_load_io(struct lightrec_cstate *cstate,
 
 	rec_load_memory(cstate, block, offset, code, swap_code, is_unsigned,
 			cstate->state->offset_io, rec_io_mask(cstate->state));
+}
+
+static void rec_load_io_guarded(struct lightrec_cstate *cstate,
+				const struct block *block, u16 offset,
+				jit_code_t code, jit_code_t swap_code,
+				bool is_unsigned)
+{
+	const struct lightrec_state *state = cstate->state;
+	struct regcache *reg_cache = cstate->reg_cache;
+	struct opcode *op = &block->opcode_list[offset];
+	jit_state_t *_jit = block->_jit;
+	union code c = op->c;
+	jit_node_t *to_fb, *to_end, *lcf_skip, *lcf_skip2;
+	u32 learned = 0x1f800000 | LIGHTREC_FLAGS_GET_IO_ADDR(op->flags);
+	bool load_delay = op_flag_load_delay(op->flags) && !cstate->no_load_delay;
+	bool gpustat = learned == 0x1f801814;
+	struct native_register *snap;
+	s8 cw;
+	u8 rs, idx, val, offr, r1, zero = 0, t = 0, t2 = 0;
+
+	jit_note(__FILE__, __LINE__);
+
+	r1 = lightrec_alloc_reg(reg_cache, _jit, JIT_R1);
+
+	rs = lightrec_alloc_reg_in(reg_cache, _jit, c.i.rs, 0);
+	idx = lightrec_alloc_reg_temp(reg_cache, _jit);
+
+	offr = lightrec_alloc_reg_temp_with_value(reg_cache, _jit,
+						  (intptr_t)state->offset_io);
+	cw = lightrec_get_reg_with_value(reg_cache,
+					 (intptr_t) state->c_wrapper);
+	if (cw < 0) {
+		cw = lightrec_alloc_reg_temp(reg_cache, _jit);
+		jit_ldxi(cw, LIGHTREC_REG_STATE, lightrec_offset(c_wrapper));
+		lightrec_temp_set_value(reg_cache, cw,
+					(intptr_t) state->c_wrapper);
+	}
+
+	if (load_delay)
+		zero = lightrec_alloc_reg_in(reg_cache, _jit, 0, 0);
+
+	val = lightrec_alloc_reg_temp(reg_cache, _jit);
+	if (gpustat) {
+		t = lightrec_alloc_reg_temp(reg_cache, _jit);
+		t2 = lightrec_alloc_reg_temp(reg_cache, _jit);
+	}
+
+	jit_addi(idx, rs, (s16)c.i.imm);
+	jit_andi(idx, idx, 0x1fffffff);
+
+	lightrec_clean_reg_if_loaded(reg_cache, _jit, c.i.rs, false);
+	if (load_delay) {
+		lightrec_discard_reg_if_loaded(reg_cache, REG_TEMP);
+		lightrec_clean_reg_if_loaded(reg_cache, _jit, c.i.rt, true);
+	} else if (c.i.rt) {
+		lightrec_discard_reg_if_loaded(reg_cache, c.i.rt);
+	}
+
+	to_fb = jit_bnei(idx, learned);
+
+	jit_andi(idx, idx, rec_io_mask(state));
+	jit_addr(idx, idx, offr);
+	jit_new_node_www(code, val, idx, 0);
+	if (is_big_endian() && swap_code) {
+		jit_new_node_ww(swap_code, val, val);
+		if (c.i.op == OP_LW && __WORDSIZE == 64)
+			jit_extr_i(val, val);
+	}
+	if (gpustat) {
+		extern uintptr_t wiiu_addr_gpuIdleAfter;
+		extern uintptr_t wiiu_addr_psxCycle;
+		extern uintptr_t wiiu_addr_hSyncCount;
+		jit_movi(t, (jit_word_t)wiiu_addr_gpuIdleAfter);
+		jit_ldxi_i(t, t, 0);
+		jit_movi(t2, (jit_word_t)wiiu_addr_psxCycle);
+		jit_ldxi_i(t2, t2, 0);
+		jit_subr(t, t, t2);
+		jit_rshi_u(t, t, 31);
+		jit_lshi(t, t, 26);
+		jit_orr(val, val, t);
+		jit_movi(t, (jit_word_t)wiiu_addr_hSyncCount);
+		jit_ldxi_i(t, t, 0);
+		lcf_skip = jit_bgei_u(t, 240);
+		jit_andi(t, val, 0x480000);
+		lcf_skip2 = jit_beqi(t, 0x480000);
+		jit_lshi(t, t2, 20);
+		jit_andi(t, t, 0x80000000);
+		jit_orr(val, val, t);
+		jit_patch(lcf_skip);
+		jit_patch(lcf_skip2);
+	}
+	if (load_delay) {
+		jit_stxi_i(lightrec_offset(temp_reg), LIGHTREC_REG_STATE, val);
+	} else if (c.i.rt) {
+		jit_stxi_i(lightrec_offset(regs.gpr) + (c.i.rt << 2),
+			   LIGHTREC_REG_STATE, val);
+	}
+
+	if (gpustat) {
+		lightrec_free_reg(reg_cache, t);
+		lightrec_free_reg(reg_cache, t2);
+	}
+	lightrec_free_reg(reg_cache, val);
+	lightrec_free_reg(reg_cache, idx);
+	lightrec_free_reg(reg_cache, offr);
+	lightrec_free_reg(reg_cache, rs);
+	lightrec_free_reg(reg_cache, cw);
+	if (load_delay)
+		lightrec_free_reg(reg_cache, zero);
+	lightrec_free_reg(reg_cache, r1);
+
+	to_end = jit_b();
+
+	snap = lightrec_regcache_enter_branch(reg_cache);
+	jit_patch(to_fb);
+	rec_io(cstate, block, offset, false, true);
+	dhw_check_join(reg_cache, block, offset, snap, "load");
+	lightrec_regcache_leave_branch(reg_cache, snap);
+	jit_patch(to_end);
 }
 
 static void rec_load_direct(struct lightrec_cstate *cstate,
@@ -1976,7 +2196,12 @@ static void rec_load(struct lightrec_cstate *state, const struct block *block,
 		rec_load_scratch(state, block, offset, code, swap_code, is_unsigned);
 		break;
 	case LIGHTREC_IO_DIRECT_HW:
-		rec_load_io(state, block, offset, code, swap_code, is_unsigned);
+		if (flags & LIGHTREC_IO_ADDR_MASK)
+			rec_load_io_guarded(state, block, offset, code,
+					    swap_code, is_unsigned);
+		else
+			rec_load_io(state, block, offset, code,
+				    swap_code, is_unsigned);
 		break;
 	case LIGHTREC_IO_DIRECT:
 		rec_load_direct(state, block, offset, code, swap_code, is_unsigned);

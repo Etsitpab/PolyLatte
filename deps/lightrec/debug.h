@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#define DEVLOG(...) ((void)0)
+
 #define NOLOG_L 0
 #define ERROR_L 1
 #define WARNING_L 2

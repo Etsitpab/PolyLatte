@@ -35,12 +35,20 @@ char XABuf[WII_SPU_FREQ * sizeof(uint32_t) * 2] __attribute__((aligned(32)));
 char CDDABuf[CDDA_BUFFER_SIZE] __attribute__((aligned(32)));
 
 
+#ifdef __WIIU__
+unsigned int wiiu_spu_irq_n, wiiu_spu_irq_sched_n;
+#endif
 void CALLBACK SPUirq(int cycles_after) {
 	if (cycles_after > 0) {
+#ifdef __WIIU__
+		wiiu_spu_irq_sched_n++;
+#endif
 		set_event(PSXINT_SPU_IRQ, cycles_after);
 		return;
 	}
-
+#ifdef __WIIU__
+	wiiu_spu_irq_n++;
+#endif
 	psxHu32ref(0x1070) |= SWAPu32(0x200);
 }
 

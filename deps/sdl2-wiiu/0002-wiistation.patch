@@ -1,0 +1,1167 @@
+--- a/include/SDL_hints.h
++++ b/include/SDL_hints.h
+@@ -3121,6 +3121,9 @@
+  */
+ #define SDL_HINT_APPLE_RWFROMFILE_USE_RESOURCES "SDL_APPLE_RWFROMFILE_USE_RESOURCES"
+ 
++#define SDL_HINT_WIIU_CEMU_COMPAT "SDL_WIIU_CEMU_COMPAT"
++
++#define SDL_HINT_WIIU_WINDOWTEX_MEM1 "SDL_WIIU_WINDOWTEX_MEM1"
+ 
+ /**
+  * An enumeration of hint priorities
+--- a/include/SDL_system.h
++++ b/include/SDL_system.h
+@@ -825,6 +825,16 @@
+  */
+ extern DECLSPEC SDL_bool SDLCALL SDL_WiiUSetSWKBDKPAD(int channel, const void * kpad);
+ 
++extern DECLSPEC void * SDLCALL SDL_WiiUGetWindowColorBuffer(SDL_Renderer * renderer);
++
++extern DECLSPEC void * SDLCALL SDL_WiiUGetTextureColorBuffer(SDL_Texture * texture);
++
++extern DECLSPEC void * SDLCALL SDL_WiiUGetContextState(SDL_Renderer * renderer);
++
++extern DECLSPEC void SDLCALL SDL_WiiURestoreContextState(SDL_Renderer * renderer);
++
++extern DECLSPEC void SDLCALL SDL_WiiUSetDrcExclusive(SDL_bool exclusive);
++
+ #endif /* Wii U */
+ 
+ /* Ends C function definitions when using C++ */
+--- a/src/render/wiiu/SDL_render_wiiu.c
++++ b/src/render/wiiu/SDL_render_wiiu.c
+@@ -26,12 +26,16 @@
+ 
+ #include "SDL_hints.h"
+ #include "SDL_render_wiiu.h"
++#include "../../video/wiiu/SDL_wiiu_gfx_heap.h"
++#include <gx2/mem.h>
+ 
+ #include <gx2/event.h>
+ #include <gx2/swap.h>
+ #include <gx2/registers.h>
+ #include <gx2/state.h>
+ #include <gx2r/surface.h>
++#include <coreinit/thread.h>
++#include <coreinit/time.h>
+ 
+ #include <malloc.h>
+ 
+@@ -98,6 +102,8 @@
+     data->drawState.projectionMatrix[3][1] = 1.0f;
+     data->drawState.projectionMatrix[3][3] = 1.0f;
+ 
++    data->windowTexMem1 = SDL_GetHintBoolean(SDL_HINT_WIIU_WINDOWTEX_MEM1, SDL_FALSE);
++
+     /* Make a texture for the window */
+     WIIU_SDL_CreateWindowTex(renderer, window);
+ 
+@@ -134,6 +140,7 @@
+     SDL_ScaleMode s_mode;
+ 
+     if (data->windowTex.driverdata) {
++        WIIU_SDL_WindowTexToMEM2(renderer, SDL_TRUE);
+         WIIU_SDL_DestroyTexture(renderer, &data->windowTex);
+         data->windowTex = (SDL_Texture) {0};
+     }
+@@ -163,15 +170,82 @@
+ 
+     /* Setup texture and color buffer for the window */
+     WIIU_SDL_CreateTexture(renderer, &data->windowTex);
++    if (data->windowTexMem1) {
++        WIIU_SDL_WindowTexToMEM1(renderer);
++    }
+ }
+ 
+ void WIIU_SDL_DestroyWindowTex(SDL_Renderer * renderer, SDL_Window * window)
+ {
+     WIIU_RenderData *data = (WIIU_RenderData *) renderer->driverdata;
+ 
++    WIIU_SDL_WindowTexToMEM2(renderer, SDL_TRUE);
+     WIIU_SDL_DestroyTexture(renderer, &data->windowTex);
+ }
+ 
++static void WIIU_TexRepoint(WIIU_TextureData *tdata, void *image)
++{
++    tdata->texture.surface.image = image;
++    tdata->cbuf.surface.image = image;
++    GX2InitTextureRegs(&tdata->texture);
++    GX2InitColorBufferRegs(&tdata->cbuf);
++}
++
++void WIIU_SDL_WindowTexToMEM1(SDL_Renderer * renderer)
++{
++    extern void wiiu_log_write_safe(const char *);
++    WIIU_RenderData *data = (WIIU_RenderData *) renderer->driverdata;
++    WIIU_TextureData *tdata = (WIIU_TextureData *) data->windowTex.driverdata;
++    char msg[112];
++    void *block;
++
++    if (!tdata || tdata->mem1Image || !tdata->texture.surface.image) {
++        return;
++    }
++    block = WIIU_GfxHeap_MEM1Alloc(tdata->texture.surface.alignment, tdata->texture.surface.imageSize);
++    if (!block) {
++        SDL_snprintf(msg, sizeof(msg), "[SDL] windowTex: MEM1 alloc of %u kB failed, MEM2\n",
++                     (unsigned) (tdata->texture.surface.imageSize >> 10));
++        wiiu_log_write_safe(msg);
++        return;
++    }
++    SDL_memset(block, 0, tdata->texture.surface.imageSize);
++    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE | GX2_INVALIDATE_MODE_COLOR_BUFFER, block,
++                  tdata->texture.surface.imageSize);
++    tdata->mem2Image = tdata->texture.surface.image;
++    tdata->mem1Image = block;
++    WIIU_TexRepoint(tdata, block);
++    SDL_snprintf(msg, sizeof(msg), "[SDL] windowTex: %ux%u %u kB in MEM1 %08x (MEM1 free %u kB)\n",
++                 (unsigned) tdata->texture.surface.width, (unsigned) tdata->texture.surface.height,
++                 (unsigned) (tdata->texture.surface.imageSize >> 10), (unsigned) (uintptr_t) block,
++                 (unsigned) (WIIU_GfxHeap_MEM1FreeSize() >> 10));
++    wiiu_log_write_safe(msg);
++}
++
++void WIIU_SDL_WindowTexToMEM2(SDL_Renderer * renderer, SDL_bool freeMem1)
++{
++    extern void wiiu_log_write_safe(const char *);
++    WIIU_RenderData *data = (WIIU_RenderData *) renderer->driverdata;
++    WIIU_TextureData *tdata = (WIIU_TextureData *) data->windowTex.driverdata;
++    void *block;
++
++    if (!tdata || !tdata->mem1Image) {
++        return;
++    }
++    block = tdata->mem1Image;
++    if (freeMem1) {
++        GX2DrawDone();
++    }
++    WIIU_TexRepoint(tdata, tdata->mem2Image);
++    tdata->mem1Image = NULL;
++    tdata->mem2Image = NULL;
++    if (freeMem1) {
++        WIIU_GfxHeap_MEM1Free(block);
++    }
++    wiiu_log_write_safe(freeMem1 ? "[SDL] windowTex: back in MEM2 (MEM1 block freed)\n"
++                                 : "[SDL] windowTex: back in MEM2 before the release\n");
++}
++
+ int WIIU_SDL_SetRenderTarget(SDL_Renderer * renderer, SDL_Texture * texture)
+ {
+     WIIU_RenderData *data = (WIIU_RenderData *) renderer->driverdata;
+@@ -295,8 +369,26 @@
+        hasn't even been submitted to the GPU yet */
+     GX2Flush();
+ 
+-    /* Wait on the buffers timestamp */
+-    return GX2WaitTimeStamp(t->timestamp);
++    {
++        extern volatile unsigned wiiu_flip_stage;
++        extern void wiiu_log_write_safe(const char *);
++        int spins;
++        wiiu_flip_stage = 25;
++        for (spins = 0;
++             GX2GetRetiredTimeStamp() < t->timestamp &&
++             spins < 2000; spins++)
++            OSSleepTicks(OSMillisecondsToTicks(1));
++        wiiu_flip_stage = 26;
++        if (GX2GetRetiredTimeStamp() < t->timestamp) {
++            char _b[160];
++            snprintf(_b, sizeof _b,
++                "[tdw] texwait stall: retired=%llu want=%llu\n",
++                (unsigned long long)GX2GetRetiredTimeStamp(),
++                (unsigned long long)t->timestamp);
++            wiiu_log_write_safe(_b);
++        }
++    }
++    return GX2GetRetiredTimeStamp() >= t->timestamp;
+ }
+ 
+ void WIIU_FrameDone(WIIU_RenderData *r)
+@@ -309,7 +401,28 @@
+ 
+     /* Ensure the previous frame has been rendered completely */
+     if (GX2GetRetiredTimeStamp() < r->lastFrameTimestamp) {
+-        GX2WaitTimeStamp(r->lastFrameTimestamp);
++        extern volatile unsigned wiiu_flip_stage;
++        extern void wiiu_log_write_safe(const char *);
++        int spins;
++        wiiu_flip_stage = 23;
++        for (spins = 0;
++             GX2GetRetiredTimeStamp() < r->lastFrameTimestamp &&
++             spins < 2000; spins++)
++            OSSleepTicks(OSMillisecondsToTicks(1));
++        wiiu_flip_stage = 24;
++        if (GX2GetRetiredTimeStamp() < r->lastFrameTimestamp) {
++            char _b[200]; uint32_t _sc, _fc; OSTime _lf, _lv;
++            GX2GetSwapStatus(&_sc, &_fc, &_lf, &_lv);
++            snprintf(_b, sizeof _b,
++                "[fdw] framedone stall: retired=%llu last=%llu cur=%llu "
++                "swap=%u flip=%u lastflip=%llu vsync=%llu\n",
++                (unsigned long long)GX2GetRetiredTimeStamp(),
++                (unsigned long long)r->lastFrameTimestamp,
++                (unsigned long long)r->currFrameTimestamp,
++                _sc, _fc,
++                (unsigned long long)_lf, (unsigned long long)_lv);
++            wiiu_log_write_safe(_b);
++        }
+     }
+ 
+     /* Free inactive render data, now that we're sure the GPU is no longer using it */
+@@ -323,7 +436,7 @@
+     .info = {
+         .name = "WiiU GX2",
+         .flags = SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE,
+-        .num_texture_formats = 15,
++        .num_texture_formats = 16,
+         .texture_formats = {
+             SDL_PIXELFORMAT_RGBA8888,
+             SDL_PIXELFORMAT_RGBX8888,
+@@ -344,12 +457,62 @@
+             SDL_PIXELFORMAT_ABGR8888,
+ 
+             SDL_PIXELFORMAT_ARGB2101010,
++            SDL_PIXELFORMAT_RGB565,
+         },
+         .max_texture_width = 8192,
+         .max_texture_height = 8192,
+     },
+ };
+ 
++void *SDL_WiiUGetWindowColorBuffer(SDL_Renderer *renderer)
++{
++    WIIU_RenderData *data;
++    WIIU_TextureData *tdata;
++
++    if (!renderer || !renderer->driverdata) {
++        return NULL;
++    }
++    data = (WIIU_RenderData *) renderer->driverdata;
++    tdata = (WIIU_TextureData *) data->windowTex.driverdata;
++    if (!tdata) {
++        return NULL;
++    }
++    return &tdata->cbuf;
++}
++
++void *SDL_WiiUGetTextureColorBuffer(SDL_Texture *texture)
++{
++    WIIU_TextureData *tdata;
++
++    if (!texture || !texture->driverdata) {
++        return NULL;
++    }
++    tdata = (WIIU_TextureData *) texture->driverdata;
++    return &tdata->cbuf;
++}
++
++void *SDL_WiiUGetContextState(SDL_Renderer *renderer)
++{
++    WIIU_RenderData *data;
++
++    if (!renderer || !renderer->driverdata) {
++        return NULL;
++    }
++    data = (WIIU_RenderData *) renderer->driverdata;
++    return data->ctx;
++}
++
++void SDL_WiiURestoreContextState(SDL_Renderer *renderer)
++{
++    WIIU_RenderData *data;
++
++    if (!renderer || !renderer->driverdata) {
++        return;
++    }
++    data = (WIIU_RenderData *) renderer->driverdata;
++    GX2SetContextState(data->ctx);
++}
++
+ #endif /* SDL_VIDEO_RENDER_WIIU */
+ 
+ /* vi: set ts=4 sw=4 expandtab: */
+--- a/src/render/wiiu/SDL_render_wiiu.h
++++ b/src/render/wiiu/SDL_render_wiiu.h
+@@ -89,6 +89,7 @@
+     OSTime lastFrameTimestamp;
+     SDL_Texture windowTex;
+     WIIU_DrawState drawState;
++    SDL_bool windowTexMem1;
+ };
+ 
+ struct WIIU_TextureData
+@@ -97,8 +98,13 @@
+     GX2Texture texture;
+     GX2ColorBuffer cbuf;
+     OSTime timestamp;
++    void *mem1Image;
++    void *mem2Image;
+ };
+ 
++void WIIU_SDL_WindowTexToMEM1(SDL_Renderer * renderer);
++void WIIU_SDL_WindowTexToMEM2(SDL_Renderer * renderer, SDL_bool freeMem1);
++
+ /* Ask texture driver to allocate texture's memory from MEM1 */
+ #define WIIU_TEXTURE_MEM1_MAGIC (void *)0xCAFE0001
+ 
+@@ -209,12 +215,12 @@
+         /* packed16 formats: 565 */
+         case SDL_PIXELFORMAT_RGB565: {
+             outFmt.fmt = GX2_SURFACE_FORMAT_UNORM_R5_G6_B5;
+-            outFmt.compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
++            outFmt.compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_1);
+             break;
+         }
+         case SDL_PIXELFORMAT_BGR565: {
+             outFmt.fmt = GX2_SURFACE_FORMAT_UNORM_R5_G6_B5;
+-            outFmt.compMap = GX2_COMP_MAP(GX2_SQ_SEL_B, GX2_SQ_SEL_G, GX2_SQ_SEL_R, GX2_SQ_SEL_A);
++            outFmt.compMap = GX2_COMP_MAP(GX2_SQ_SEL_B, GX2_SQ_SEL_G, GX2_SQ_SEL_R, GX2_SQ_SEL_1);
+             break;
+         }
+ 
+--- a/src/render/wiiu/SDL_rpresent_wiiu.c
++++ b/src/render/wiiu/SDL_rpresent_wiiu.c
+@@ -37,6 +37,13 @@
+ 
+ static SDL_bool tvDrcEnabled = SDL_FALSE;
+ 
++static SDL_bool s_drcExclusive = SDL_FALSE;
++
++void SDL_WiiUSetDrcExclusive(SDL_bool exclusive)
++{
++    s_drcExclusive = exclusive;
++}
++
+ int WIIU_SDL_SetVSync(SDL_Renderer * renderer, const int vsync)
+ {
+     WIIU_VideoData *videodata = (WIIU_VideoData *) SDL_GetVideoDevice()->driverdata;
+@@ -90,21 +97,48 @@
+ 
+     }
+ 
++    { static int s_had_fg = 0;
++      WIIU_VideoData *vd = (WIIU_VideoData *) SDL_GetVideoDevice()->driverdata;
++      if (vd->hasForeground && vd->tvScanBuffer && vd->drcScanBuffer &&
++          (!tvDrcEnabled || !s_had_fg)) {
++          GX2SetTVBuffer(vd->tvScanBuffer, vd->tvScanBufferSize,
++              vd->tvRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,
++              GX2_BUFFERING_MODE_DOUBLE);
++          GX2SetDRCBuffer(vd->drcScanBuffer, vd->drcScanBufferSize,
++              vd->drcRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,
++              GX2_BUFFERING_MODE_DOUBLE);
++          GX2SetTVEnable(TRUE);
++          GX2SetDRCEnable(TRUE);
++          tvDrcEnabled = SDL_TRUE;
++      }
++      s_had_fg = vd->hasForeground;
++    }
++
++    extern int wiiu_scanout_squelch;
++    if (!wiiu_scanout_squelch) {
+     /* Only render to TV if the window is *not* drc-only */
+     if (!(flags & SDL_WINDOW_WIIU_GAMEPAD_ONLY)) {
+         GX2CopyColorBufferToScanBuffer(&tdata->cbuf, GX2_SCAN_TARGET_TV);
+     }
+ 
+     if (!(flags & SDL_WINDOW_WIIU_TV_ONLY)) {
+-        GX2CopyColorBufferToScanBuffer(&tdata->cbuf, GX2_SCAN_TARGET_DRC);
++        if (!s_drcExclusive || (flags & SDL_WINDOW_WIIU_GAMEPAD_ONLY)) {
++            GX2CopyColorBufferToScanBuffer(&tdata->cbuf, GX2_SCAN_TARGET_DRC);
++        }
++    }
+     }
+ 
+     /* Swap buffers if the window doesn't prevent it */
++    { extern volatile unsigned wiiu_flip_stage;
++      wiiu_flip_stage = 20;
+     if (!(flags & SDL_WINDOW_WIIU_PREVENT_SWAP)) {
+         GX2SwapScanBuffers();
+     }
++    wiiu_flip_stage = 21;
+ 
+     GX2Flush();
++    wiiu_flip_stage = 22;
++    }
+ 
+     /* Restore SDL context state */
+     GX2SetContextState(data->ctx);
+@@ -112,13 +146,6 @@
+     /* Notify renderer that the frame is complete */
+     WIIU_FrameDone(data);
+ 
+-    /* TV and DRC can now be enabled after the first frame was drawn */
+-    if (!tvDrcEnabled) {
+-        GX2SetTVEnable(TRUE);
+-        GX2SetDRCEnable(TRUE);
+-        tvDrcEnabled = SDL_TRUE;
+-    }
+-
+     return 0;
+ }
+ 
+--- a/src/render/wiiu/SDL_rtexture_wiiu.c
++++ b/src/render/wiiu/SDL_rtexture_wiiu.c
+@@ -21,6 +21,7 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ #include "../../SDL_internal.h"
++#include "SDL_hints.h"
+ 
+ #if SDL_VIDEO_RENDER_WIIU
+ 
+@@ -87,9 +88,7 @@
+                     GX2R_RESOURCE_USAGE_CPU_WRITE | GX2R_RESOURCE_USAGE_CPU_READ |
+                     GX2R_RESOURCE_USAGE_GPU_WRITE | GX2R_RESOURCE_USAGE_GPU_READ;
+ 
+-    /* Allocate normal textures from MEM2 */
+-    if (texture->driverdata != WIIU_TEXTURE_MEM1_MAGIC)
+-        surface_flags |= GX2R_RESOURCE_USAGE_FORCE_MEM2;
++    surface_flags |= GX2R_RESOURCE_USAGE_FORCE_MEM2;
+ 
+     /* Allocate the texture's surface */
+     res = GX2RCreateSurface(
+@@ -155,6 +154,9 @@
+ {
+     WIIU_TextureData *tdata = (WIIU_TextureData *) texture->driverdata;
+     GX2RUnlockSurfaceEx(&tdata->texture.surface, 0, 0);
++    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
++                  tdata->texture.surface.image,
++                  tdata->texture.surface.imageSize);
+ }
+ 
+ void WIIU_SDL_SetTextureScaleMode(SDL_Renderer * renderer, SDL_Texture * texture, SDL_ScaleMode scaleMode)
+@@ -168,6 +170,29 @@
+     }
+ }
+ 
++static void WIIU_Bswap16InPlace(void *buf, size_t bytes)
++{
++    Uint32 *p = (Uint32 *)buf;
++    size_t words = bytes >> 2;
++    size_t i;
++    for (i = 0; i < words; i++) {
++        Uint32 v = p[i];
++        p[i] = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
++    }
++}
++
++static void WIIU_CopySwap16(void *dst, const void *src, size_t bytes)
++{
++    Uint32 *d = (Uint32 *)dst;
++    const Uint32 *s = (const Uint32 *)src;
++    size_t words = bytes >> 2;
++    size_t i;
++    for (i = 0; i < words; i++) {
++        Uint32 v = s[i];
++        d[i] = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
++    }
++}
++
+ int WIIU_SDL_UpdateTexture(SDL_Renderer * renderer, SDL_Texture * texture,
+                            const SDL_Rect * rect, const void *pixels, int pitch)
+ {
+@@ -178,6 +203,12 @@
+     Uint8 *src = (Uint8 *) pixels, *dst;
+     int row, dst_pitch;
+     bool src_aligned, dst_aligned;
++    static SDL_bool cemu_compat = SDL_FALSE;
++    static SDL_bool cemu_compat_read = SDL_FALSE;
++    if (!cemu_compat_read) {
++        cemu_compat = SDL_GetHintBoolean(SDL_HINT_WIIU_CEMU_COMPAT, SDL_FALSE);
++        cemu_compat_read = SDL_TRUE;
++    }
+ 
+     if (!videodata->hasForeground) {
+         return 0;
+@@ -191,20 +222,31 @@
+         src_aligned = ((uintptr_t)src & 7U) == 0;
+         dst_aligned = ((uintptr_t)dst & 7U) == 0;
+         /* DMA works best on textures bigger than 5KiB */
+-        if ((total_size > 5120) && (src_aligned && dst_aligned)) {
++        if (!cemu_compat && (total_size > 5120) && (src_aligned && dst_aligned)) {
+             DCFlushRange(src, total_size);
+             /* Run a single DMA transfer and wait until transfer is done */
+-            while (!DMAEWaitDone(DMAECopyMem(dst, src, total_size >> 2, DMAE_SWAP_NONE)));
++            while (!DMAEWaitDone(DMAECopyMem(dst, src, total_size >> 2,
++                BytesPerPixel == 2 ? DMAE_SWAP_16 : DMAE_SWAP_NONE)));
++        } else if (cemu_compat && BytesPerPixel == 2) {
++            WIIU_CopySwap16(dst, src, total_size);
+         } else {
+             /* Otherwise, fallback to a single memory copy */
+             OSBlockMove(dst, src, total_size, true);
++            if (BytesPerPixel == 2)
++                WIIU_Bswap16InPlace(dst, total_size);
+         }
+     } else {
+         /* Flush source first */
+         DCFlushRange(src, total_size);
+         for (row = 0; row < rect->h; ++row) {
+             /* Do not flush per line here */
+-            OSBlockMove(dst, src, length, false);
++            if (cemu_compat && BytesPerPixel == 2) {
++                WIIU_CopySwap16(dst, src, length);
++            } else {
++                OSBlockMove(dst, src, length, false);
++                if (BytesPerPixel == 2)
++                    WIIU_Bswap16InPlace(dst, length);
++            }
+             src += pitch;
+             dst += dst_pitch;
+         }
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -3437,6 +3437,12 @@
+     }
+ }
+ 
++#ifdef __WIIU__
++extern void wiiu_vq_mark(const char *stage);
++#else
++static void wiiu_vq_mark(const char *stage) { (void)stage; }
++#endif
++
+ void SDL_VideoQuit(void)
+ {
+     int i;
+@@ -3445,19 +3451,29 @@
+         return;
+     }
+ 
++    wiiu_vq_mark("vq0:enter");
+     /* Halt event processing before doing anything else */
+     SDL_TouchQuit();
++    wiiu_vq_mark("vq0:touchquit");
+     SDL_MouseQuit();
++    wiiu_vq_mark("vq0:mousequit");
+     SDL_KeyboardQuit();
++    wiiu_vq_mark("vq0:kbdquit");
+     SDL_QuitSubSystem(SDL_INIT_EVENTS);
++    wiiu_vq_mark("vq0:eventsquit");
+ 
+     SDL_EnableScreenSaver();
++    wiiu_vq_mark("vq0:saver");
+ 
+     /* Clean up the system video */
+     while (_this->windows) {
++        wiiu_vq_mark("vq0:win-iter");
+         SDL_DestroyWindow(_this->windows);
++        wiiu_vq_mark("vq0:win-destroyed");
+     }
++    wiiu_vq_mark("vq0:windows-done");
+     _this->VideoQuit(_this);
++    wiiu_vq_mark("vq0:driver-done");
+ 
+     for (i = 0; i < _this->num_displays; ++i) {
+         SDL_VideoDisplay *display = &_this->displays[i];
+--- a/src/video/wiiu/SDL_wiiu_gfx_heap.c
++++ b/src/video/wiiu/SDL_wiiu_gfx_heap.c
+@@ -83,12 +83,26 @@
+     return 0;
+ }
+ 
++void *WIIU_GfxHeap_ForegroundAllocScanbuf(uint32_t align, uint32_t size)
++{
++    MEMHeapHandle heap = MEMGetBaseHeapHandle(MEM_BASE_HEAP_FG);
++    if (align < 4) {
++        align = 4;
++    }
++    return MEMAllocFromFrmHeapEx(heap, size, align);
++}
++
+ int WIIU_GfxHeap_ForegroundInit(void)
+ {
+     MEMHeapHandle heap = MEMGetBaseHeapHandle(MEM_BASE_HEAP_FG);
+     uint32_t size;
+     void *base;
+ 
++    if (!MEMRecordStateForFrmHeap(heap, FRM_HEAP_STATE_TAG)) {
++        printf("%s: MEMRecordStateForFrmHeap failed\n", __FUNCTION__);
++        return -1;
++    }
++
+     size = MEMGetAllocatableSizeForFrmHeapEx(heap, 4);
+     if (!size) {
+         printf("%s: MEMAllocFromFrmHeapEx(heap, 0x%X, 4)\n", __FUNCTION__, size);
+@@ -119,7 +133,7 @@
+         GfxHeap_Foreground = NULL;
+     }
+ 
+-    MEMFreeToFrmHeap(foreground, MEM_FRM_HEAP_FREE_ALL);
++    MEMFreeByStateToFrmHeap(foreground, FRM_HEAP_STATE_TAG);
+     return 0;
+ }
+ 
+@@ -139,6 +153,11 @@
+     return block;
+ }
+ 
++uint32_t WIIU_GfxHeap_MEM1FreeSize(void)
++{
++    return GfxHeap_MEM1 ? MEMGetAllocatableSizeForExpHeapEx(GfxHeap_MEM1, 4) : 0;
++}
++
+ void WIIU_GfxHeap_MEM1Free(void *block)
+ {
+     if (!GfxHeap_MEM1) {
+@@ -175,29 +194,14 @@
+ 
+ void *WIIU_GfxHeap_GX2RAlloc(GX2RResourceFlags flags, uint32_t size, uint32_t alignment)
+ {
+-    // Color, depth, scan buffers all belong in MEM1
+-    if ((flags & (GX2R_RESOURCE_BIND_COLOR_BUFFER
+-                | GX2R_RESOURCE_BIND_DEPTH_BUFFER
+-                | GX2R_RESOURCE_BIND_SCAN_BUFFER
+-                | GX2R_RESOURCE_USAGE_FORCE_MEM1))
+-        && !(flags & GX2R_RESOURCE_USAGE_FORCE_MEM2)) {
+-        return WIIU_GfxHeap_MEM1Alloc(alignment, size);
+-    } else {
+-        return memalign(alignment, size);
+-    }
++    (void)flags;
++    return memalign(alignment, size);
+ }
+ 
+ void WIIU_GfxHeap_GX2RFree(GX2RResourceFlags flags, void *block)
+ {
+-    if ((flags & (GX2R_RESOURCE_BIND_COLOR_BUFFER
+-                | GX2R_RESOURCE_BIND_DEPTH_BUFFER
+-                | GX2R_RESOURCE_BIND_SCAN_BUFFER
+-                | GX2R_RESOURCE_USAGE_FORCE_MEM1))
+-        && !(flags & GX2R_RESOURCE_USAGE_FORCE_MEM2)) {
+-        return WIIU_GfxHeap_MEM1Free(block);
+-    } else {
+-        return free(block);
+-    }
++    (void)flags;
++    free(block);
+ }
+ 
+ #endif /* SDL_VIDEO_DRIVER_WIIU */
+--- a/src/video/wiiu/SDL_wiiu_gfx_heap.h
++++ b/src/video/wiiu/SDL_wiiu_gfx_heap.h
+@@ -39,8 +39,10 @@
+ void *WIIU_GfxHeap_MEM1Alloc(uint32_t align, uint32_t size);
+ 
+ void WIIU_GfxHeap_MEM1Free(void *block);
++uint32_t WIIU_GfxHeap_MEM1FreeSize(void);
+ 
+ void *WIIU_GfxHeap_ForegroundAlloc(uint32_t align, uint32_t size);
++void *WIIU_GfxHeap_ForegroundAllocScanbuf(uint32_t align, uint32_t size);
+ 
+ void WIIU_GfxHeap_ForegroundFree(void *block);
+ 
+--- a/src/video/wiiu/SDL_wiiuvideo.c
++++ b/src/video/wiiu/SDL_wiiuvideo.c
+@@ -48,6 +48,8 @@
+ #include <stdint.h>
+ 
+ #include <coreinit/foreground.h>
++#include <coreinit/thread.h>
++#include <coreinit/time.h>
+ #include <proc_ui/procui.h>
+ #include <sysapp/launch.h>
+ 
+@@ -65,44 +67,110 @@
+ 
+ static SDL_bool running = SDL_FALSE;
+ 
++volatile unsigned int wiiu_sdl_pump_stage;
++volatile int wiiu_sdl_hasfg;
++volatile int wiiu_sdl_enteringbg;
++
++extern void wiiu_log_write_safe(const char *);
++
++static SDL_bool WIIU_GX2Drained(Uint32 timeout_ms)
++{
++	OSTime deadline = OSGetSystemTime() + OSMillisecondsToTicks(timeout_ms);
++	for (;;) {
++		if (GX2GetRetiredTimeStamp() >= GX2GetLastSubmittedTimeStamp()) {
++			return SDL_TRUE;
++		}
++		if (OSGetSystemTime() >= deadline) {
++			return SDL_FALSE;
++		}
++		OSSleepTicks(OSMillisecondsToTicks(5));
++	}
++}
++
++void wiiu_vq_mark(const char *stage)
++{
++	extern void wiiu_udp_send(const char *) __attribute__((weak));
++	if (wiiu_udp_send) {
++		char line[96];
++		snprintf(line, sizeof(line), "[%s]\n", stage);
++		wiiu_udp_send(line);
++	}
++	(void)stage;
++}
++
++static OSTime s_fg_acquired_at;
++volatile int wiiu_rel_stage = 0;
++static SDL_bool s_fg_released = SDL_FALSE;
++static volatile SDL_bool s_dd_released = SDL_FALSE;
++static volatile SDL_bool s_quit_no_release = SDL_FALSE;
++
+ static int WIIU_ForegroundAcquired(_THIS)
+ {
+ 	WIIU_VideoData *videodata;
+ 	SDL_Window* window;
++	extern void wiiu_log_write_safe(const char *);
+ 
++	wiiu_sdl_pump_stage = 10;
++	wiiu_log_write_safe("[fa0] acq enter\n");
+ 	if (!running) {
+ 		return 0;
+ 	}
+ 
+ 	videodata = (WIIU_VideoData *) _this->driverdata;
+ 	window = _this->windows;
++	if (!s_fg_released) {
++		wiiu_log_write_safe("[fa!] dup acquire\n");
++		return 0;
++	}
++	s_fg_released = SDL_FALSE;
++	s_dd_released = SDL_FALSE;
+ 	videodata->hasForeground = SDL_TRUE;
++	wiiu_sdl_hasfg = 1;
++
++	wiiu_sdl_pump_stage = 11;
++	if (!videodata->tvScanBuffer) {
++		videodata->tvScanBuffer = WIIU_GfxHeap_ForegroundAllocScanbuf(
++			GX2_SCAN_BUFFER_ALIGNMENT, videodata->tvScanBufferSize);
++		if (!videodata->tvScanBuffer) {
++			return -1;
++		}
++	}
++	if (!videodata->drcScanBuffer) {
++		videodata->drcScanBuffer = WIIU_GfxHeap_ForegroundAllocScanbuf(
++			GX2_SCAN_BUFFER_ALIGNMENT, videodata->drcScanBufferSize);
++		if (!videodata->drcScanBuffer) {
++			return -1;
++		}
++	}
+ 
+ 	// initialize gfx heaps once in forground
+ 	if (WIIU_GfxHeap_ForegroundInit() != 0) {
+ 		return -1;
+ 	}
++	wiiu_log_write_safe("[fa1] fg-init ok\n");
+ 
++	wiiu_sdl_pump_stage = 12;
+ 	if (WIIU_GfxHeap_MEM1Init() != 0) {
+ 		return -1;
+ 	}
++	wiiu_log_write_safe("[fa2] mem1-init ok\n");
+ 
+-	// allocate and set scanbuffers
+-	videodata->tvScanBuffer = WIIU_GfxHeap_ForegroundAlloc(GX2_SCAN_BUFFER_ALIGNMENT, videodata->tvScanBufferSize);
+-	if (!videodata->tvScanBuffer) {
+-		return -1;
+-	}
++	wiiu_log_write_safe("[fa3] tv alloc\n");
+ 
+ 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU, videodata->tvScanBuffer, videodata->tvScanBufferSize);
++	wiiu_sdl_pump_stage = 13;
+ 	GX2SetTVBuffer(videodata->tvScanBuffer, videodata->tvScanBufferSize, videodata->tvRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, GX2_BUFFERING_MODE_DOUBLE);
++	wiiu_log_write_safe("[fa4] tvbuf set\n");
+ 
+-	videodata->drcScanBuffer = WIIU_GfxHeap_ForegroundAlloc(GX2_SCAN_BUFFER_ALIGNMENT, videodata->drcScanBufferSize);
+-	if (!videodata->drcScanBuffer) {
+-		return -1;
+-	}
++	wiiu_log_write_safe("[fa5] drc alloc\n");
+ 
+ 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU, videodata->drcScanBuffer, videodata->drcScanBufferSize);
++	wiiu_sdl_pump_stage = 14;
+ 	GX2SetDRCBuffer(videodata->drcScanBuffer, videodata->drcScanBufferSize, videodata->drcRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, GX2_BUFFERING_MODE_DOUBLE);
++	wiiu_log_write_safe("[fa6] drcbuf set\n");
++
++	GX2SetTVEnable(TRUE);
++	GX2SetDRCEnable(TRUE);
+ 
+ 	if (videodata->handleProcUI) {
+ 		SDL_SendAppEvent(SDL_APP_WILLENTERFOREGROUND);
+@@ -113,6 +181,7 @@
+ 		GX2SetSwapInterval(0); /* Workaround for leaving foreground with a swap interval 0 */
+ 	}
+ 
++	wiiu_sdl_pump_stage = 15;
+ 	while (window) {
+ 		SDL_Renderer* renderer = SDL_GetRenderer(window);
+ 
+@@ -126,6 +195,9 @@
+ 
+ 		window = window->next;
+ 	}
++	wiiu_sdl_pump_stage = 16;
++	wiiu_log_write_safe("[fa9] acq done\n");
++	s_fg_acquired_at = OSGetSystemTime();
+ 
+ 	return 0;
+ }
+@@ -134,26 +206,61 @@
+ {
+ 	WIIU_VideoData *videodata;
+ 	SDL_Window* window;
++	extern void wiiu_log_write_safe(const char *);
+ 
++	wiiu_rel_stage = 1;
++	wiiu_log_write_safe("[fr0] rel enter\n");
+ 	if (!running) {
++		wiiu_rel_stage = 0;
+ 		return 0;
+ 	}
+ 
+ 	videodata = (WIIU_VideoData *) _this->driverdata;
+ 	window = _this->windows;
+ 
+-	// make sure the GPU is done drawing
+-	GX2DrawDone();
+-
+-	if (videodata->tvScanBuffer) {
+-		WIIU_GfxHeap_ForegroundFree(videodata->tvScanBuffer);
+-		videodata->tvScanBuffer = NULL;
++	if (s_fg_released) {
++		if (!s_dd_released) {
++			ProcUIDrawDoneRelease();
++			s_dd_released = SDL_TRUE;
++			wiiu_log_write_safe("[frD] ddone-rel(dup)\n");
++		}
++		wiiu_log_write_safe("[fr!] dup release\n");
++		wiiu_rel_stage = 0;
++		return 0;
+ 	}
++	s_fg_released = SDL_TRUE;
+ 
+-	if (videodata->drcScanBuffer) {
+-		WIIU_GfxHeap_ForegroundFree(videodata->drcScanBuffer);
+-		videodata->drcScanBuffer = NULL;
++	wiiu_rel_stage = 2;
++	{ extern void wiiu_gx2w_quiesce(void); wiiu_gx2w_quiesce(); }
++	wiiu_rel_stage = 3;
++	wiiu_log_write_safe("[frw] worker quiesced\n");
++
++	// make sure the GPU is done drawing
++	wiiu_rel_stage = 4;
++	if (!WIIU_GX2Drained(2000)) {
++		{ if (!s_dd_released && !s_quit_no_release) {
++			ProcUIDrawDoneRelease();
++			s_dd_released = SDL_TRUE;
++			wiiu_log_write_safe("[frD] ddone-rel(undrained)\n");
++		  } }
++		videodata->hasForeground = SDL_FALSE;
++		wiiu_sdl_hasfg = 0;
++		wiiu_log_write_safe("[frX] drain timeout — heaps kept\n");
++		return 0;
+ 	}
++	wiiu_rel_stage = 5;
++	wiiu_log_write_safe("[fr1] drained\n");
++
++	wiiu_rel_stage = 6;
++	wiiu_rel_stage = 7;
++	wiiu_log_write_safe("[frU] scanout kept-on\n");
++
++	{ if (!s_dd_released && !s_quit_no_release) {
++		ProcUIDrawDoneRelease();
++		s_dd_released = SDL_TRUE;
++		wiiu_log_write_safe("[frD] ddone-rel\n");
++	  } }
++	wiiu_rel_stage = 10;
+ 
+ 	while (window) {
+ 		SDL_Renderer* renderer = SDL_GetRenderer(window);
+@@ -167,6 +274,11 @@
+ 			SDL_SendWindowEvent(window, SDL_WINDOWEVENT_HIDDEN, 0, 0);
+ 		}
+ 
++		if (renderer) {
++			extern void WIIU_SDL_WindowTexToMEM2(SDL_Renderer *renderer, SDL_bool freeMem1);
++			WIIU_SDL_WindowTexToMEM2(renderer, SDL_FALSE);
++		}
++
+ 		// Destroy window texture, we no longer have access to foreground memory
+ 		if (renderer) {
+ 			// TODO this causes crashes on exit for some reason?
+@@ -177,14 +289,22 @@
+ 		window = window->next;
+ 	}
+ 
++	wiiu_rel_stage = 10;
++	wiiu_log_write_safe("[fr2] scanbuf kept\n");
++	wiiu_rel_stage = 11;
+ 	WIIU_GfxHeap_MEM1Destroy();
++	wiiu_rel_stage = 12;
++	wiiu_log_write_safe("[fr4] mem1 destroyed\n");
++	wiiu_rel_stage = 13;
+ 	WIIU_GfxHeap_ForegroundDestroy();
+-
+-	// This is necessary to avoid a black frame on leaving foreground
+-	GX2SetTVEnable(TRUE);
+-	GX2SetDRCEnable(TRUE);
++	wiiu_rel_stage = 14;
++	wiiu_log_write_safe("[fr5] fg destroyed\n");
++	wiiu_log_write_safe("[fr3] heaps destroyed\n");
+ 
+ 	videodata->hasForeground = SDL_FALSE;
++	wiiu_sdl_hasfg = 0;
++	wiiu_log_write_safe("[fr9] rel done\n");
++	wiiu_rel_stage = 0;
+ 
+ 	return 0;
+ }
+@@ -263,6 +383,7 @@
+ 	running = SDL_TRUE;
+ 
+ 	// if this is running, the application is already in foreground so call the callback
++	s_fg_released = SDL_TRUE;
+ 	if (WIIU_ForegroundAcquired(_this) != 0) {
+ 		free(videodata->commandBufferPool);
+ 		videodata->commandBufferPool = NULL;
+@@ -296,51 +417,86 @@
+ static void WIIU_VideoQuit(_THIS)
+ {
+ 	WIIU_VideoData *videodata = (WIIU_VideoData *) _this->driverdata;
++	ProcUIStatus status;
++	int i;
+ 
++	wiiu_vq_mark("vq:enter");
+ 	WIIU_SWKBD_Finalize();
++	wiiu_vq_mark("vq:swkbd");
+ 
+-	if (videodata->handleProcUI) {
+-		// Put ProcUI into EXIT state if user stopped processing events
+-		// before SDL_QUIT was generated.
+-		if (ProcUIIsRunning() && !videodata->exitingProcUI) {
+-			SDL_bool procui_running = SDL_TRUE;
++	// if we're in foreground, destroy foreground data
++	wiiu_vq_mark("vq:pre-fgrel");
++	if (videodata->handleProcUI && ProcUIIsRunning() &&
++	    !videodata->exitingProcUI) {
++		{ extern volatile int wiiu_backgrounded; wiiu_backgrounded = 1; }
++		WIIU_GX2Drained(500);
++		ProcUIClearCallbacks();
++		wiiu_vq_mark("vq:cbclear");
++		if (videodata->hasForeground && !videodata->enteringBackground)
+ 			SYSLaunchMenu();
+-			while (procui_running) {
+-				switch (ProcUIProcessMessages(TRUE)) {
+-				case PROCUI_STATUS_RELEASE_FOREGROUND:
++		wiiu_vq_mark("vq:launched");
++		for (i = 0; i < 400 && ProcUIIsRunning(); i++) {
++			if (videodata->enteringBackground) {
++				if (WIIU_GX2Drained(100)) {
++					videodata->enteringBackground = SDL_FALSE;
++					wiiu_sdl_enteringbg = 0;
++					if (!s_dd_released) {
++						ProcUIDrawDoneRelease();
++						s_dd_released = SDL_TRUE;
++					}
++				}
++				continue;
++			}
++			status = ProcUIProcessMessages(TRUE);
++			if (status == PROCUI_STATUS_RELEASE_FOREGROUND) {
++				wiiu_vq_mark("vq:pm-rel");
++				if (!s_dd_released) {
+ 					ProcUIDrawDoneRelease();
+-					break;
+-				case PROCUI_STATUS_EXITING:
+-					procui_running = SDL_FALSE;
+-					break;
+-				default:
+-					;
++					s_dd_released = SDL_TRUE;
+ 				}
++			} else if (status == PROCUI_STATUS_EXITING) {
++				wiiu_vq_mark("vq:pm-exit");
++				videodata->exitingProcUI = SDL_TRUE;
++				break;
+ 			}
+ 		}
++		wiiu_vq_mark("vq:pump-done");
+ 	}
+-
+-	// if we're in foreground, destroy foreground data
+-	if (videodata->hasForeground) {
++	if (videodata->hasForeground && !videodata->exitingProcUI) {
++		s_quit_no_release = SDL_TRUE;
+ 		WIIU_ForegroundReleased(_this);
++		s_quit_no_release = SDL_FALSE;
+ 	}
++	videodata->hasForeground = SDL_FALSE;
++	wiiu_vq_mark("vq:fgrel-done");
+ 
+ 	// shutdown GX2 and free command buffer
+-	GX2Shutdown();
++	if (WIIU_GX2Drained(1500)) {
++		GX2Shutdown();
++		wiiu_vq_mark("vq:gx2shutdown");
++	} else {
++		wiiu_vq_mark("vq:gx2shutdown-skip-undrained");
++	}
+ 
+ 	if (videodata->commandBufferPool) {
+ 		free(videodata->commandBufferPool);
+ 		videodata->commandBufferPool = NULL;
+ 	}
++	videodata->tvScanBuffer = NULL;
++	videodata->drcScanBuffer = NULL;
++	wiiu_vq_mark("vq:cmdpool");
+ 
+ 	if (videodata->handleProcUI) {
+ 		ProcUIShutdown();
+ 	}
++	wiiu_vq_mark("vq:procuishut");
+ 
+ 	if (videodata->kbd_init)
+ 		SDL_WIIU_QuitKeyboard(_this);
++	wiiu_vq_mark("vq:kbdquit");
+ 
+ 	running = SDL_FALSE;
++	wiiu_vq_mark("vq:done");
+ }
+ 
+ static int WIIU_CreateSDLWindow(_THIS, SDL_Window * window)
+@@ -374,24 +530,56 @@
+ {
+ 	WIIU_VideoData *videodata = (WIIU_VideoData *) _this->driverdata;
+ 
++	wiiu_sdl_pump_stage = 1;
+ 	if (videodata->handleProcUI) {
+ 		if (videodata->enteringBackground) {
+ 			// The previous ProcUIProcessMessages() received a
+ 			// PROCUI_STATUS_RELEASE_FOREGROUND.
+-			videodata->enteringBackground = SDL_FALSE;
+-			ProcUIDrawDoneRelease();
++			wiiu_sdl_pump_stage = 2;
++			if (WIIU_GX2Drained(100)) {
++				wiiu_log_write_safe("[dd>] drain-ok\n");
++				videodata->enteringBackground = SDL_FALSE;
++				wiiu_sdl_enteringbg = 0;
++				if (!s_dd_released) {
++					ProcUIDrawDoneRelease();
++					s_dd_released = SDL_TRUE;
++				}
++				wiiu_log_write_safe("[dd<] drawnone\n");
++			} else {
++				wiiu_log_write_safe("[dd!] drain-wait\n");
++				wiiu_sdl_pump_stage = 0;
++				return;
++			}
+ 		}
+ 
+ 		if (ProcUIIsRunning() && !videodata->exitingProcUI) {
+-			ProcUIStatus status = ProcUIProcessMessages(TRUE);
++			static OSTime s_last_block_pump;
++			OSTime now = OSGetSystemTime();
++			SDL_bool throttle = videodata->hasForeground &&
++				!videodata->enteringBackground &&
++				(OSTicksToMilliseconds(now - s_last_block_pump) < 100 ||
++				 OSTicksToMilliseconds(now - s_fg_acquired_at) < 250);
++			if (!throttle) {
++			ProcUIStatus status;
++			SDL_bool tmark = !videodata->hasForeground ||
++				OSTicksToMilliseconds(now - s_fg_acquired_at) < 2000;
++			s_last_block_pump = now;
++			wiiu_sdl_pump_stage = 3;
++			if (tmark) wiiu_log_write_safe("[pm>]\n");
++			status = ProcUIProcessMessages(TRUE);
++			if (tmark) wiiu_log_write_safe("[pm<]\n");
++			wiiu_sdl_pump_stage = 4;
+ 			switch (status) {
+ 			case PROCUI_STATUS_IN_FOREGROUND:
+ 				videodata->enteringBackground = SDL_FALSE;
++				wiiu_sdl_enteringbg = 0;
+ 				break;
+ 			case PROCUI_STATUS_IN_BACKGROUND:
+ 				break;
+ 			case PROCUI_STATUS_RELEASE_FOREGROUND: {
+ 				SDL_Window *window = _this->windows;
++				{ extern volatile int wiiu_backgrounded;
++				  wiiu_backgrounded = 1; }
+ 				while (window) {
+ 					// No longer in foreground, window is no longer
+ 					// visible.
+@@ -405,6 +593,7 @@
+ 				// events queued above. The next call to WIIU_PumpEvents()
+ 				// is the one that actually enters the background.
+ 				videodata->enteringBackground = SDL_TRUE;
++				wiiu_sdl_enteringbg = 1;
+ 				break;
+ 			}
+ 			case PROCUI_STATUS_EXITING:
+@@ -412,11 +601,15 @@
+ 				SDL_SendQuit();
+ 				break;
+ 			}
++			}
+ 		}
+ 	}
+ 
++	wiiu_sdl_pump_stage = 5;
+ 	SDL_WIIU_PumpKeyboardEvents(_this);
++	wiiu_sdl_pump_stage = 6;
+ 	WIIU_SWKBD_Calc();
++	wiiu_sdl_pump_stage = 0;
+ }
+ 
+ static void WIIU_DeleteDevice(_THIS)
+@@ -471,4 +664,59 @@
+ 	WIIU_CreateDevice
+ };
+ 
++int SDL_WiiUGetScanBuffers(SDL_Renderer *renderer,
++	void **tv, uint32_t *tvSize, void **drc, uint32_t *drcSize)
++{
++	SDL_VideoDevice *_this = SDL_GetVideoDevice();
++	WIIU_VideoData *videodata;
++
++	(void)renderer;
++	if (!_this || !_this->driverdata) {
++		return -1;
++	}
++	videodata = (WIIU_VideoData *)_this->driverdata;
++	if (!videodata->hasForeground) {
++		return -1;
++	}
++	if (tv)     *tv     = videodata->tvScanBuffer;
++	if (tvSize) *tvSize = videodata->tvScanBufferSize;
++	if (drc)    *drc    = videodata->drcScanBuffer;
++	if (drcSize)*drcSize = videodata->drcScanBufferSize;
++	return 0;
++}
++
++int SDL_WiiUHasForeground(SDL_Renderer *renderer)
++{
++	SDL_VideoDevice *_this = SDL_GetVideoDevice();
++	(void)renderer;
++	if (!_this || !_this->driverdata) {
++		return 0;
++	}
++	return ((WIIU_VideoData *)_this->driverdata)->hasForeground ? 1 : 0;
++}
++
++int SDL_WiiURepointScanBuffers(SDL_Renderer *renderer)
++{
++	SDL_VideoDevice *_this = SDL_GetVideoDevice();
++	WIIU_VideoData *videodata;
++
++	(void)renderer;
++	if (!_this || !_this->driverdata) {
++		return -1;
++	}
++	videodata = (WIIU_VideoData *)_this->driverdata;
++	if (!videodata->hasForeground || !videodata->tvScanBuffer) {
++		return -1;
++	}
++	GX2SetTVBuffer(videodata->tvScanBuffer, videodata->tvScanBufferSize,
++		videodata->tvRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,
++		GX2_BUFFERING_MODE_DOUBLE);
++	if (videodata->drcScanBuffer) {
++		GX2SetDRCBuffer(videodata->drcScanBuffer, videodata->drcScanBufferSize,
++			videodata->drcRenderMode, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8,
++			GX2_BUFFERING_MODE_DOUBLE);
++	}
++	return 0;
++}
++
+ #endif /* SDL_VIDEO_DRIVER_WIIU */

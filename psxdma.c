@@ -36,6 +36,14 @@
 // Dma3   in CdRom.c
 
 void spuInterrupt() {
+#ifdef __WIIU__
+	extern void wiiu_dma4_log(unsigned int, u32, u32);
+	extern unsigned int wiiu_dma4_chcr_w;
+	wiiu_dma4_log(5, 0x10c8, SWAP32(HW_DMA4_CHCR));
+	if (wiiu_dma4_chcr_w <= 400)
+		SysPrintf("[d4int] spuint chcr=%08x cyc=%u\n",
+			  SWAP32(HW_DMA4_CHCR), psxRegs.cycle);
+#endif
 	if (HW_DMA4_CHCR & SWAP32(0x01000000))
 	{
 		HW_DMA4_CHCR &= SWAP32(~0x01000000);
@@ -47,6 +55,14 @@ void psxDma4(u32 madr, u32 bcr, u32 chcr) { // SPU
 	u32 words, words_max = 0, words_copy;
 	u16 *ptr;
 
+#ifdef __WIIU__
+	{ extern void wiiu_dma4_log(unsigned int, u32, u32);
+	  extern unsigned int wiiu_dma4_chcr_w;
+	  wiiu_dma4_log(4, 0x10c8, chcr);
+	  if (wiiu_dma4_chcr_w <= 400)
+		SysPrintf("[d4run] psxDma4 madr=%08x bcr=%08x chcr=%08x cyc=%u\n",
+			  madr, bcr, chcr, psxRegs.cycle); }
+#endif
 	madr &= ~3;
 	ptr = getDmaRam(madr, &words_max);
 	//if (ptr == INVALID_PTR)

@@ -1,121 +1,173 @@
-![WiiStation logo](https://github.com/xjsxjs197/WiiSXRX_2022/raw/main/logo.png)
+# PolyLatte
 
-# WiiStation
+A PlayStation emulator for the Wii U. Its GPU renderer draws games at up to
+4x their native resolution, on the TV and the GamePad at the same time.
 
-WiiStation (formerly WiiSXRX_2022), is a Sony PlayStation 1 (PS1/PSX/PSone) emulator, forked from the original WiiSX-RX (https://github.com/niuus/WiiSXRX) emulator by NiuuS, originally a port of PCSX-Reloaded, but with many changes from PCSX-ReARMed, for the Nintendo Wii/Wii U.
+PolyLatte is the Wii U port of
+[WiiStation](https://github.com/xjsxjs197/WiiSXRX_2022) by xjsxjs197, which
+is itself based on WiiSX-RX, PCSX-Reloaded and PCSX-ReARMed.
 
-## The following changes have been made to the code based on WiiSXRX.
+## Screenshots
 
-* HID controllers support!
+Each pair is the same frame, drawn by the original software renderer
+(left, PlayStation resolution) and by the Wii U GPU at 4x (right).
 
-  Supported controllers referred to [Nintendont](https://github.com/FIX94/Nintendont).
+### Crash Bandicoot 2
 
-  If you want to add controllers beyond what Nintendont supports, you need to add a new INI configuration file. The process should be as follows:
-  
-  Connect your HID controller to the Wii, and then start **HID_Test.dol** (please modify it to **boot.dol**). If the controller is supported, you will see normal connection information and information when each button is pressed.
-  Send me the information when each button is pressed, and I will create an INI file. Or, refer to 0810_0003.ini to create your INI file.
-  You can refer to the information in this link:
-  https://gbatemp.net/threads/nintendont-custom-controller-configuration-file.633068/#post-10164777
+![Crash Bandicoot 2, CPU vs GPU 4x](screenshots/crash2_side.png)
+![Crash Bandicoot 2, detail](screenshots/crash2_zoom.png)
 
-* Incorporating the latest CDROM and CDRISO codes from PCSX-ReARMed, the compatibility of the system has been greatly improved.
-  Many games that could not be run or had problems before can be run now.
+![Crash Bandicoot 2, 40 frames, CPU vs GPU 4x](screenshots/crash2_clip.gif)
 
-* CDDA (Compact Disc Digital Audio) tracks & multi-tracks support.
+### Spyro the Dragon
 
-* Incorporating the timer (system timings emulation) codes from PCSX-ReARMed.
+![Spyro the Dragon, CPU vs GPU 4x](screenshots/spyro_side.png)
+![Spyro the Dragon, detail](screenshots/spyro_zoom.png)
 
-* Combined the latest DFSound module from PCSX-ReARMed and used the SDL library.
-  The sound quality of the system has been greatly improved.
+### Final Fantasy VII
 
-* Adding the new, updated PSX dynamic recompiler [Lightrec](https://github.com/pcercuei/lightrec) by pcercuei, the speed/performance of the emulation is greatly improved. The 'new' PPC Dynarec is kept as an option in case compatibility or speed changes much.
+![Final Fantasy VII, CPU vs GPU 4x](screenshots/ff7_side.png)
+![Final Fantasy VII, detail](screenshots/ff7_zoom.png)
 
-* Posibility of selecting between the old GPU video plugin based on **P.E.Op.S. Soft GPU** (slightly faster) and the new GPU video plugin based on **gpulib + DFXVideo** (more compatible).
+### Tekken 3
 
-* 240p support!
+![Tekken 3, CPU vs GPU 4x](screenshots/tekken3_side.png)
+![Tekken 3, detail](screenshots/tekken3_zoom.png)
 
-* Interlace mode support - renders the games to a resolution close to the real PSX hardware (480i mode), which gives full speed to 480i games!
+## Features
 
-* Posibility of enabling/disabling bilinear, trap, and deflicker filters!
+- **GPU renderer at up to 4x:** games are drawn by the Wii U GPU at up to
+  4x their resolution on each axis. Very large screens drop to 2x on that
+  axis so the game keeps its speed. The original software renderer is
+  one menu switch away.
+- **TV and GamePad together:** the game shows on both screens.
+- **In-game menu:** press **HOME** or **Select + Start**.
+  The game pauses while the menu is open. Four pages:
+  - **Game:** resume, save and load states (several slots), swap disc,
+    reset, choose another game, exit to the Wii U menu.
+  - **Video:** renderer (CPU / GPU), integer scaling, FPS counter,
+    frame limit.
+  - **Controls:** a button preset per player, *PlayStation style*
+    (buttons where a PlayStation pad has them) or *Wii U style*
+    (A confirms, B goes back).
+  - **System:** BIOS, menu screen, what to show at launch (the game list
+    or the last game), version, credits.
 
-* PS1 Lightguns support! Both **Namco GunCon** and **Konami Justifier** lightguns are supported and emulated with the Wiimotes! (Needs to be enabled in emulator settings and calibrate them by using the in-game calibration screen)
+  ![The Video page of the menu on the TV (left) and the GamePad (right)](screenshots/menu_tv_gamepad.png)
 
-* Experimental PS1 Mouse support via the Wiimote IR.
+- **Controllers:** GamePad, Wii U Pro Controller, Wii Remote with a
+  Classic Controller; two players.
+- **Memory cards** saved on the SD card. A built-in HLE BIOS boots games
+  without a BIOS file; a real one is used when present.
 
-* PS1 Multitap support! With options for enabling them on both Port 1 and Port 2, supports up to 8 players. (Needs to be enabled in emulator settings and controllers need to be set for use the Multitap adequately)
+## Install
 
-* Support for BIN+CUE, ISO, IMG, and eboot PBP (a compressed format for PS1 games on PSP) formats.
+1. Install [Aroma](https://aroma.foryour.cafe) on your Wii U.
+2. Download `PolyLatte-<version>.zip` from the Releases page and unzip
+   it at the root of the SD card (it holds `wiiu/apps/PolyLatte.wuhb`).
+3. Put your games in `sd:/polylatte/games/` (see below).
+4. Start **PolyLatte** from the Wii U menu.
 
-* CHD v1-v5 compressed format support with the [libCHDr](https://github.com/rtissera/libchdr) library from rtissera and [MAME](https://github.com/mamedev/mame).
+## Games
 
-* Support for multiple languages.
-  At first, I wanted to refer to Snes9x GX and support TTF font library.
-  However, it encountered a memory leak problem, resulting in automatic exit.
-  So it can only be made into a specific font.
-  Font char information: first two byte: BigEndianUnicode char code, followed by a character picture in IA8 format with a size of 24 * 24.
+Each game in `sd:/polylatte/games/` is either a single file or a folder:
 
-* For some customized Chinese culture games, specific BIOS is automatically loaded.
-  For example:  sd:\wiisxrx\isos\武藏传.ISO => sd:\wiisxrx\bios\武藏传.bin
+    sd:/polylatte/games/
+        Spyro the Dragon.pbp
+        Tekken 3.cue
+        Tekken 3.bin
+        Final Fantasy VII/
+            Final Fantasy VII.m3u
+            Final Fantasy VII (Disc 1).cue
+            Final Fantasy VII (Disc 1).bin
+            Final Fantasy VII (Disc 2).cue
+            ...
 
-* Other minor corrections, such as disc changing (swap) and automatic fixes (autoFix functions) for some games.
+- **Formats:** `.cue` with its `.bin` tracks, `.bin`, `.iso`, `.img`, `.pbp`,
+  `.chd`, and `.m3u` playlists.
+- **Folders:** a folder holds one game. PolyLatte boots its `.m3u` first,
+  then its `.cue`, then any other image.
+- **Multi-disc games:** list the discs in an `.m3u`, one file name per
+  line, in disc order. Change disc in game with **Game > Swap disc**.
+- **Choosing a game:** PolyLatte starts on the list of your games. To
+  start the last game played instead, set **System > At launch** to
+  *Last game*. In game, pick another with **Game > Game select**.
+- Memory cards are saved in `sd:/polylatte/saves/`, save states in
+  `sd:/polylatte/states/`.
 
-  ※※※ Note: It reads a font file in a fixed location, so make sure that [sd:/wiisxrx/fonts/chs.dat] exists ※※※
+## Compatibility
 
-## Changes on 'new' PPC Dynarec:
+Measured on a Wii U with the GPU renderer at 4x, in a gameplay scene of
+each game. All of these run at full speed there:
 
-* Modification of some dynamic compilation instructions on the PPC Dynarec, such as SLLV, SRLV, SRAV, Final Fantasy 9 and Biohazard 3 (Resident Evil 3) can be run.
-(Part of the division instruction uses a static compilation instruction)
+Final Fantasy VII, Mega Man X4, Silent Hill, Gran Turismo, Crash
+Bandicoot 2 and 3, Spyro the Dragon, Castlevania: Symphony of the Night,
+Resident Evil, Soul Blade, Twisted Metal 2, Metal Gear Solid, Tomb Raider.
 
-* Emulation of more instructions, such BREAK and SYSCALL, makes more games to be playable with the PPC Dynarec (ex., EA Sports F1 2000).
+Known issues:
 
-* Many other emulation, speed and events improvements, some of them courtesy of PCSX-ReARMed.
+- Some games still slow down in places: Rayman, Bloody Roar and Syphon
+  Filter 2 (about 80 % of full speed), and 2D scenes in Final Fantasy VII.
+- Sound can stutter in a few games even at full speed.
+- A few picture defects remain, for example the rightmost pixel column in
+  Silent Hill and tearing while scrolling in Castlevania: SotN.
 
-## Goals
+If a game crashes, the app writes `sd:/polylatte/crash.txt`; please attach
+it to an issue.
 
-* Improve GTE (Geometry Transformation Engine) code to provide 3D game speed.
-  By using the paired single instruction, most of the GTE logic has been rewritten, and FPS has indeed improved by about 2 frames.
-  However, due to accuracy issues, there may be minor image/graphical issues.
+## Build
 
-* Further improvement of HID controller support via USB.
-  By reading and checking the code of [Nintendont](https://github.com/FIX94/Nintendont), we have understood the working principle of the HID controller,
-  but it is still a little bit short to port Nintendont's HID control logic to WiiStation.
+You need devkitPro with `wut`, `devkitPPC`, `ppc-freetype`, `ppc-libpng`,
+`wiiu-sdl2_mixer` and `wuhbtool`, plus `cmake`.
 
-* Use the graphics display mode of GL to provide image quality and performance.
-  (At least transplant the texture caching logic in OpenGL, it may improve running efficiency/performance.)
+    deps/sdl2-wiiu/build.sh             # SDL 2.32.10 + the Wii U patches
+    make -C Gamecube -f Makefile_WiiU   # -> Gamecube/WiiSXRX_WiiU.wuhb
 
-Any help is appreciated.
+## Credits
 
-## Compilation information
+PolyLatte is the Wii U port of WiiStation. It stands on the work of
+many people; thank you all.
 
-* devkitPPC r41-2 + libOGC2 (until git [7456c4ab](https://github.com/extremscorner/libogc2/commit/7456c4abf3e8e8ccd7eac7bb7cbe808128befa55)) + SDL + GNU Lightning + Lightrec
+### Emulator
 
-  You can download devkitPPC r41-2 (and older versions) here: https://wii.leseratte10.de/devkitPro/
+| Project | People | Licence |
+|---|---|---|
+| [WiiStation / WiiSXRX_2022](https://github.com/xjsxjs197/WiiSXRX_2022) | xjsxjs197, saulfabreg (Wii VC Project), Jokippo, DDinghoya, Sönke Joppien, fanXbox, cassiojsl | GPL |
+| WiiSX-RX | NiuuS | GPL |
+| WiiSX / CubeSX | emu_kidid, tehpola, sepp256; later matguitarist, Daxtsu, Mystro256, FIX94 | GPL |
+| PCSX, PCSX-df, PCSX-Reloaded, PCSX-ReARMed | the PCSX teams; Wei Mingzhi; notaz | GPL |
+| P.E.Op.S. Soft GPU, DFXVideo, DFSound | Pete Bernert and the P.E.Op.S. team | GPL (`PeopsSoftGPU/license.txt`) |
+| [Lightrec](https://github.com/pcercuei/lightrec) (dynamic recompiler) | Paul Cercueil | LGPL-2.1+ (`deps/lightrec/COPYING`) |
+| [GNU lightning](https://www.gnu.org/software/lightning/) | Paulo Cesar Pereira de Andrade and the GNU lightning authors | LGPL-3.0+ (`deps/lightning-wiiu/src/COPYING.LESSER`) |
+| [libchdr](https://github.com/rtissera/libchdr) (CHD images) | Romain Tisserand and contributors | BSD-3-Clause (`deps/libchdr/LICENSE.txt`) |
+| zlib, LZMA SDK, Zstandard (used by libchdr) | Jean-loup Gailly and Mark Adler; Igor Pavlov; Meta Platforms | zlib, public domain, BSD (`deps/libchdr/deps/*/`) |
 
-  The modified devkitPPC base rules and the compiled libOCG2, SDL, GNU Lightning and Lightrec libraries are here: https://github.com/xjsxjs197/WiiSXRX_2022/raw/main/lightrec+Libogc2.zip
+### Wii U
 
-  The compiled SDL is here: https://github.com/xjsxjs197/WiiSXRX_2022/raw/main/libSDL.a
+| Project | People | Licence |
+|---|---|---|
+| [SDL 2](https://libsdl.org) | Sam Lantinga and the SDL contributors | zlib |
+| SDL 2 Wii U port (`deps/sdl2-wiiu/0001-wiiu-port.patch`) | GaryOderNichts, Ash Logan (quarktheawesome), Roberto Van Eeden (rw-r-r-0644), Daniel K. O. | zlib |
+| [wut](https://github.com/devkitPro/wut), devkitPPC, wuhbtool | devkitPro, WinterMute, fincs, Ash Logan and contributors | zlib / GPL (build tools) |
+| [Aroma](https://aroma.foryour.cafe) (homebrew environment, not bundled) | Maschell and contributors | — |
+| [CafeGLSL](https://github.com/Exzap/CafeGLSL) (shader compiler, build time) | Exzap; based on Mesa | see its repository (not bundled) |
 
-## WiiStation Credits
+### Look
 
-WiiStation (formerly WiiSXRX_2022) - developed by xjsxjs197 - https://github.com/xjsxjs197/WiiSXRX_2022
+| Asset | People | Licence |
+|---|---|---|
+| [Quicksand](https://github.com/andrew-paglinawan/QuicksandFamily) font (menu text) | Andrew Paglinawan and the Quicksand Project Authors | SIL OFL 1.1 (`third_party/wiiu-common/ui/fonts/OFL.txt`) |
+| DejaVu Sans (menu key symbols) | Bitstream, Tavmjong Bah, the DejaVu fonts team | Bitstream Vera / public domain (`third_party/wiiu-common/ui/fonts/DejaVu-LICENSE.txt`) |
 
-240p/Lightgun/Mouse/Multitap support, some fixes and additional improvements by Jokippo - http://github.com/Jokippo
+### PolyLatte
 
-WiiStation icon - made by Dakangel (high quality logo made by saulfabreg)
+Wii U port, GX2 renderer, menu, icon: Etsitpab.
 
-WiiSX-RX fork - developed by NiuuS - https://github.com/NiuuS/WiiSXRX
+## Licence
 
-WiiSX-R fork - developed by Mystro256 - https://github.com/Mystro256/WiiSXR
+GPL-3.0 (`LICENSE`). Bundled components keep their own licences, listed under
+Credits.
 
-PCSX-Revolution - developed by Firnis - https://code.google.com/archive/p/pcsx-revolution/downloads ; https://github.com/Firnis/pcsx-revolution
-
-WiiSX - developed by emu_kidid, tehpola, sepp256 - https://github.com/emukidid/PCSXGC ; https://code.google.com/archive/p/pcsxgc/downloads
-
-PCSX-ReARMed - developed by notaz - https://github.com/notaz/pcsx_rearmed ; some other changes by Libretro - https://github.com/libretro/pcsx_rearmed
-
-libOGC2 - developed by Extrems - https://github.com/extremscorner/libogc2
-
-Lightrec - developed by pcercuei - https://github.com/pcercuei/lightrec
-
-libCHDr - developed by MAME Team and rtissera - https://github.com/rtissera/libchdr
-
-Thanks for everyone's attention and enthusiasm, which gives me the motivation to continue this project.
+PlayStation is a trademark of Sony Interactive Entertainment and Wii U a
+trademark of Nintendo. This project is not affiliated with either. Use your
+own game discs.

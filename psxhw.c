@@ -31,6 +31,65 @@
 char debug[256];
 #endif // DISP_DEBUG
 
+#ifdef __WIIU__
+#define WIIU_DMA4_EV_N 128
+u32 wiiu_dma4_ev[WIIU_DMA4_EV_N * 3];
+unsigned int wiiu_dma4_evi;
+#define WIIU_SPU_EV_N 64
+u32 wiiu_spu_ev[WIIU_SPU_EV_N * 3];
+unsigned int wiiu_spu_evi;
+void wiiu_dma4_log(unsigned int kind, u32 add, u32 val) {
+	u32 *e = &wiiu_dma4_ev[(wiiu_dma4_evi % WIIU_DMA4_EV_N) * 3];
+	e[0] = psxRegs.pc;
+	e[1] = (kind << 28) | (add & 0xffff);
+	e[2] = val;
+	wiiu_dma4_evi++;
+}
+
+static void wiiu_spu_log(unsigned int kind, u32 add, u32 val) {
+	u32 *e = &wiiu_spu_ev[(wiiu_spu_evi % WIIU_SPU_EV_N) * 3];
+	e[0] = psxRegs.pc;
+	e[1] = (kind << 28) | (add & 0xffff);
+	e[2] = val;
+	wiiu_spu_evi++;
+}
+
+static void wiiu_spu_log_d(unsigned int kind, u32 add, u32 val) {
+	if (wiiu_spu_evi) {
+		u32 *p = &wiiu_spu_ev[((wiiu_spu_evi - 1) % WIIU_SPU_EV_N) * 3];
+		if (p[0] == psxRegs.pc &&
+		    p[1] == ((kind << 28) | (add & 0xffff)) && p[2] == val)
+			return;
+	}
+	wiiu_spu_log(kind, add, val);
+}
+
+unsigned int wiiu_dma4_chcr_w;
+
+#define WIIU_HWTRACE_DMA(add, kind, val) do { \
+	u32 a_ = (add) & 0xffff; \
+	if (a_ >= 0x10c0 && a_ <= 0x10cf) { \
+		wiiu_dma4_log(kind, add, val); \
+		if (a_ == 0x10c8 || a_ == 0x10cc) { \
+			if (++wiiu_dma4_chcr_w <= 400) \
+				SysPrintf("[d4chcr] #%u pc=%08x k=%u v=%08x cyc=%u\n", \
+					  wiiu_dma4_chcr_w, psxRegs.pc, kind, val, \
+					  psxRegs.cycle); \
+		} \
+	} \
+} while (0)
+#define WIIU_HWTRACE_SPU(add, kind, val) do { \
+	u32 a_ = (add) & 0xffff; \
+	if (a_ >= 0x1d80 && a_ < 0x1dc0) \
+		wiiu_spu_log(kind, add, val); \
+	else if (a_ >= 0x1c00 && a_ < 0x1d80 && (a_ & 0xf) == 0xc) \
+		wiiu_spu_log_d(kind, add, val); \
+} while (0)
+#else
+#define WIIU_HWTRACE_DMA(add, kind, val)
+#define WIIU_HWTRACE_SPU(add, kind, val)
+#endif
+
 static u32 (*psxHwReadGpuSRptr)(void) = psxHwReadGpuSR;
 
 void psxHwReset() {
@@ -47,6 +106,9 @@ void psxHwReset() {
 void psxHwWriteIstat(u32 value)
 {
     u16 stat = LOAD_SWAP16p(psxHAddr(0x1070)) & (u16)(value);
+#ifdef __WIIU__
+	{ extern void sio_ev_add(char, unsigned short); sio_ev_add('s', value); }
+#endif
     STORE_SWAP16p(psxHAddr(0x1070), stat);
 
     psxRegs.CP0.n.Cause &= ~0x400;
@@ -57,6 +119,18 @@ void psxHwWriteIstat(u32 value)
 void psxHwWriteImask(u32 value)
 {
     u16 stat = LOAD_SWAP16p(psxHAddr(0x1070));
+#ifdef __WIIU__
+	{
+		extern int wiiu_mcd_trace;
+		extern unsigned int sio_mcdst(void);
+		extern void wiiu_sio_reg_log(int,int,unsigned int);
+		{
+			static int imn;
+			if (wiiu_mcd_trace && imn < 96) { imn++;
+				SysPrintf("[imask] wr 1074 val=%04x mcdst=%d\n", value, sio_mcdst()); }
+		}
+	}
+#endif
     STORE_SWAP16p(psxHAddr(0x1074), (u16)(value));
     psxRegs.CP0.n.Cause &= ~0x400;
     if (stat & (u16)(value)) {
@@ -100,9 +174,20 @@ void psxHwWriteGpuSR(u32 value)
         frame_counter |= 1;
 }
 
+#ifdef __WIIU__
+u32 wiiu_gpu_idle_rem(void)
+{
+    return (u32)(s32)(psxRegs.gpuIdleAfter - psxRegs.cycle);
+}
+#endif
+
 u32 psxHwReadGpuSR(void)
 {
     u32 v, c = psxRegs.cycle;
+#ifdef __WIIU__
+    extern unsigned int wiiu_gpusrd_n;
+    wiiu_gpusrd_n++;
+#endif
 
     // meh2, syncing for img bit, might want to avoid it..
     gpuSyncPluginSR();
@@ -134,9 +219,30 @@ u32 psxHwReadGpuSRbusyHack(void)
     return v;
 }
 
+#ifdef __WIIU__
+unsigned int wiiu_io_r8[8], wiiu_io_r16[8], wiiu_io_r32[8];
+unsigned int wiiu_io_spu_last, wiiu_io_rcnt_last;
+unsigned int wiiu_io_rcnt_pc, wiiu_io_spu_pc, wiiu_io_istat_pc, wiiu_io_gpustat_pc;
+static int wiiu_io_class(u32 a) {
+	if (a == 0x1800) return 0;
+	if (a >= 0x1100 && a <= 0x112f) return 1;
+	if (a >= 0x1c00 && a < 0x2000) return 2;
+	if (a == 0x1814) return 3;
+	if (a == 0x1070) return 4;
+	if (a == 0x1074) return 5;
+	if (a == 0x1810) return 6;
+	return 7;
+}
+#endif
+
 u8 psxHwRead8(u32 add) {
     u8 hard;
 
+#ifdef __WIIU__
+    { int c = wiiu_io_class(add & 0xffff); wiiu_io_r8[c]++;
+      if (c == 2) wiiu_io_spu_last = add & 0xffff;
+      if (c == 1) wiiu_io_rcnt_last = add & 0xffff; }
+#endif
     switch (add & 0xffff) {
         case 0x1040: hard = sioRead8(); break;
         case 0x1800: hard = cdrRead0(); break;
@@ -144,6 +250,7 @@ u8 psxHwRead8(u32 add) {
         case 0x1802: hard = cdrRead2(); break;
         case 0x1803: hard = cdrRead3(); break;
 
+#ifdef __WIIU__
         case 0x1041: case 0x1042: case 0x1043:
         case 0x1044: case 0x1045:
         case 0x1046: case 0x1047:
@@ -155,7 +262,15 @@ u8 psxHwRead8(u32 add) {
         case 0x1054: case 0x1055:
         case 0x1058: case 0x1059:
         case 0x105a: case 0x105b:
-        case 0x105c: case 0x105d:
+        case 0x105c: case 0x105d: {
+            static int sio8n;
+            if (sio8n < 48) { sio8n++;
+                SysPrintf("[sio8rd] %04x @%08x\n", add & 0xffff, psxRegs.pc); }
+            log_unhandled("unhandled r8  %08x @%08x\n", add, psxRegs.pc);
+            hard = psxHu8(add);
+            break;
+        }
+#endif
         case 0x1100: case 0x1101:
         case 0x1104: case 0x1105:
         case 0x1108: case 0x1109:
@@ -190,11 +305,28 @@ u8 psxHwRead8(u32 add) {
 u16 psxHwRead16(u32 add) {
     unsigned short hard;
 
+#ifdef __WIIU__
+	extern void wiiu_sio_reg_log(int reg, int is_write, unsigned int val);
+	{ int c = wiiu_io_class(add & 0xffff); wiiu_io_r16[c]++;
+	  if (c == 2) { wiiu_io_spu_last = add & 0xffff; wiiu_io_spu_pc = psxRegs.pc; }
+	  if (c == 1) { wiiu_io_rcnt_last = add & 0xffff; wiiu_io_rcnt_pc = psxRegs.pc; }
+	  if (c == 4) wiiu_io_istat_pc = psxRegs.pc;
+	  if (c == 3) wiiu_io_gpustat_pc = psxRegs.pc; }
+#endif
     switch (add & 0xffff) {
         case 0x1040: hard = sioRead8(); break;
-        case 0x1044: hard = StatReg; break;
+        case 0x1044: hard = StatReg;
+#ifdef __WIIU__
+			wiiu_sio_reg_log(0x1044, 0, StatReg);
+			{ extern void sio_ev_add(char, unsigned short); sio_ev_add('T', StatReg); }
+#endif
+			break;
         case 0x1048: hard = ModeReg; break;
-        case 0x104a: hard = CtrlReg; break;
+        case 0x104a: hard = CtrlReg;
+#ifdef __WIIU__
+			wiiu_sio_reg_log(0x104a, 0, CtrlReg);
+#endif
+			break;
         case 0x104e: hard = BaudReg; break;
         case 0x1054: hard = sio1ReadStat16(); break;
         case 0x1100: hard = psxRcntRcount(0); break;
@@ -234,15 +366,31 @@ u16 psxHwRead16(u32 add) {
             hard = psxHu16(add);
     }
 
+#ifdef __WIIU__
+	WIIU_HWTRACE_DMA(add, 2, hard);
+	WIIU_HWTRACE_SPU(add, 2, hard);
+#endif
     return hard;
 }
 
 u32 psxHwRead32(u32 add) {
     u32 hard;
 
+#ifdef __WIIU__
+    { int c = wiiu_io_class(add & 0xffff); wiiu_io_r32[c]++;
+      if (c == 2) { wiiu_io_spu_last = add & 0xffff; wiiu_io_spu_pc = psxRegs.pc; }
+      if (c == 1) { wiiu_io_rcnt_last = add & 0xffff; wiiu_io_rcnt_pc = psxRegs.pc; }
+      if (c == 4) wiiu_io_istat_pc = psxRegs.pc;
+      if (c == 3) wiiu_io_gpustat_pc = psxRegs.pc; }
+#endif
     switch (add & 0xffff) {
         case 0x1040: hard = sioRead8(); break;
-        case 0x1044: hard = StatReg; break;
+        case 0x1044: hard = StatReg;
+#ifdef __WIIU__
+		{ extern void wiiu_sio_reg_log(int,int,unsigned int); wiiu_sio_reg_log(0x1044,0,StatReg); }
+		{ extern void sio_ev_add(char, unsigned short); sio_ev_add('t', StatReg); }
+#endif
+		break;
         case 0x1100: hard = psxRcntRcount(0); break;
         case 0x1104: hard = psxRcntRmode(0); break;
         case 0x1108: hard = psxRcntRtarget(0); break;
@@ -274,6 +422,10 @@ u32 psxHwRead32(u32 add) {
             }
             hard = psxHu32(add);
     }
+#ifdef __WIIU__
+	WIIU_HWTRACE_DMA(add, 3, hard);
+	WIIU_HWTRACE_SPU(add, 3, hard);
+#endif
     return hard;
 }
 
@@ -295,11 +447,23 @@ void psxHwWrite8(u32 add, u32 value) {
                     SPU_writeRegister(add, value, psxRegs.cycle);
                 return;
             }
+#ifdef __WIIU__
+            if (0x1041 <= (add & 0xffff) && (add & 0xffff) <= 0x105f) {
+                static int sio8wn;
+                if (sio8wn < 48) { sio8wn++;
+                    SysPrintf("[sio8wr] %04x=%02x @%08x\n", add & 0xffff,
+                              value & 0xff, psxRegs.pc); }
+            }
+#endif
     }
     psxHu8(add) = value;
 }
 
 void psxHwWrite16(u32 add, u32 value) {
+#ifdef __WIIU__
+	WIIU_HWTRACE_DMA(add, 0, value);
+	WIIU_HWTRACE_SPU(add, 0, value);
+#endif
     switch (add & 0xffff) {
         case 0x1040: sioWrite8((unsigned char)value);  return;
         case 0x1044: return;
@@ -370,6 +534,10 @@ void psxHwWrite16(u32 add, u32 value) {
 }
 
 void psxHwWrite32(u32 add, u32 value) {
+#ifdef __WIIU__
+	WIIU_HWTRACE_DMA(add, 1, value);
+	WIIU_HWTRACE_SPU(add, 1, value);
+#endif
     switch (add & 0xffff) {
         case 0x1040: sioWrite8((unsigned char)value); return;
         case 0x1070: psxHwWriteIstat(value); return;
@@ -389,7 +557,11 @@ void psxHwWrite32(u32 add, u32 value) {
         case 0x10f4: psxHwWriteDmaIcr32(value); return;
 
         case 0x1810: gpuPtr->writeData(value); return;
+#ifdef __WIIU__
         case 0x1814: psxHwWriteGpuSR(value); return;
+#else
+        case 0x1814: psxHwWriteGpuSR(value); return;
+#endif
         case 0x1820: mdecWrite0(value); break;
         case 0x1824: mdecWrite1(value); break;
 

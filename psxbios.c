@@ -38,7 +38,9 @@
 #include <ctype.h>
 #include <zlib.h>
 
+#ifndef __WIIU__
 #include <gccore.h>
+#endif
 extern char mcd1Written;
 extern char mcd2Written;
 
@@ -48,6 +50,7 @@ extern char mcd2Written;
 #include "sio.h"
 #include "psxhle.h"
 #include "psxinterpreter.h"
+#include "psxcounters.h"
 
 #ifndef PSXBIOS_LOG
 //#define PSXBIOS_LOG printf
@@ -59,6 +62,8 @@ extern char mcd2Written;
 #endif
 
 #define PTR_1 (void *)(size_t)1
+
+extern void irq_test(psxCP0Regs *cp0);
 
 extern void MTC0(int reg, u32 val);
 
@@ -473,6 +478,20 @@ static u32  DeliverEvent(u32 class, u32 spec);
 static u32  UnDeliverEvent(u32 class, u32 spec);
 static void CloseEvent(u32 ev);
 
+#ifdef __WIIU__
+static int wiiu_card_log_n;
+#define CARD_LOG(...) do { if (wiiu_card_log_n < 400) { wiiu_card_log_n++; SysPrintf(__VA_ARGS__); } } while (0)
+static u32 wiiu_b0_seen[8], wiiu_a0_seen[8], wiiu_c0_seen[8];
+#define LOGCALL(seen, tag, call) do { \
+	if (!((seen)[(call) >> 5] & (1u << ((call) & 31)))) { \
+		(seen)[(call) >> 5] |= 1u << ((call) & 31); \
+		SysPrintf(tag "%02x a0=%x\n", call, a0); \
+	} } while (0)
+#else
+#define CARD_LOG(...)
+#define LOGCALL(...)
+#endif
+
 static int card_buf_io(int is_write, int port, void *buf, u32 size)
 {
 	char *mcdptr = port ? Mcd2Data : Mcd1Data;
@@ -500,6 +519,7 @@ static int card_buf_io(int is_write, int port, void *buf, u32 size)
 		//log_unhandled("card offs+size %x+%x\n", offset, size);
 		size = 128*1024 - offset;
 	}
+	CARD_LOG("[card] buf_%s port=%d ofs=%x sz=%x\n", is_write?"w":"r", port, offset, size);
 	if (is_write) {
 		memcpy(mcdptr + offset, buf, size);
 		SaveMcdByNum(port);
@@ -1636,7 +1656,9 @@ static u8 cdrom_sync(int do_ack)
 	if (psxRegs.interrupt & (1u << PSXINT_CDR)) {
 		if ((s32)(psxRegs.cycle - event_cycles[PSXINT_CDR]) < 0)
 			psxRegs.cycle = event_cycles[PSXINT_CDR] + 1;
+#ifndef __WIIU__
 		irq_test(&psxRegs.CP0);
+#endif
 	}
 	if (do_ack) {
 		cdrWrite0(1);
@@ -2211,6 +2233,8 @@ static void psxBios_DeliverEvent() { // 07
 	mips_return(ret);
 }
 
+u32 wiiu_debug_deliver_event(u32 class, u32 spec) { return DeliverEvent(class, spec); }
+
 static s32 get_free_EvCB_slot() {
 	EvCB *ev = (EvCB *)loadRam32ptr(A_TT_EvCB);
 	u32 i, lim = loadRam32(A_TT_EvCB + 4) / 0x1c;
@@ -2280,6 +2304,41 @@ static void psxBios_WaitEvent() { // 0a
 	if ((s32)(next_interupt - psxRegs.cycle) > 0)
 		psxRegs.cycle = next_interupt;
 	psxBranchTest();
+
+#ifdef __WIIU__
+	{
+		static u32 wev_last = 0xffffffff;
+		static int wev_streak;
+		static unsigned int wev_ep = ~0u;
+		extern volatile unsigned int wiiu_probe_epoch;
+		if (wev_ep != wiiu_probe_epoch) { wev_ep = wiiu_probe_epoch; wev_last = 0xffffffff; wev_streak = 0; }
+		if (a0 != wev_last) { wev_last = a0; wev_streak = 0; }
+		if (++wev_streak == 60 || (wev_streak > 60 && (wev_streak % 3000) == 0)) {
+			SysPrintf("[wev-wedge] ev=%x streak=%d status=%x cyc=%u nextint=%u irq=%08x istat=%04x\n",
+				  a0, wev_streak, status, psxRegs.cycle, next_interupt,
+				  psxRegs.interrupt,
+				  SWAPu32(psxHu32ref(0x1070)) & 0xffff);
+			for (int i = 0; i < PSXINT_COUNT; i++)
+				if (psxRegs.interrupt & (1u<<i))
+					SysPrintf("[wev-wedge]  e%d icyc=%u+%u=%u eabs=%u\n", i,
+						  psxRegs.intCycle[i].sCycle, psxRegs.intCycle[i].cycle,
+						  psxRegs.intCycle[i].sCycle + psxRegs.intCycle[i].cycle,
+						  event_cycles[i]);
+			{
+				extern Rcnt rcnts[];
+				extern u32 psxNextCounter, psxNextsCounter;
+				for (int i = 0; i < 5; i++)
+					SysPrintf("[wev-wedge]  rc%d cyc=%u start=%u el=%u st=%u tgt=%u rate=%u mode=%04x\n",
+						  i, rcnts[i].cycle, rcnts[i].cycleStart,
+						  psxRegs.cycle - rcnts[i].cycleStart,
+						  rcnts[i].counterState, rcnts[i].target,
+						  rcnts[i].rate, rcnts[i].mode & 0xffff);
+				SysPrintf("[wev-wedge]  nextC=%u nextsC=%u\n",
+					  psxNextCounter, psxNextsCounter);
+			}
+		}
+	}
+#endif
 }
 
 static void psxBios_TestEvent() { // 0b
@@ -2830,6 +2889,7 @@ static void psxBios_firstfile() { // 42
 	if (pa0 != INVALID_PTR)
 	{
 		snprintf(ffile, sizeof(ffile), "%s", pa0);
+		CARD_LOG("[card] firstfile '%s'\n", pa0);
 		if (ffile[5] == 0)
 			strcpy(ffile + 5, "*"); // maybe?
 		nfile = 1;
@@ -2958,6 +3018,7 @@ void psxBios_delete() { // 45
 void psxBios_InitCARD() { // 4a
 	u8 *ram8 = (u8 *)psxM;
 	u32 *ram32 = (u32 *)psxM;
+	CARD_LOG("[card] InitCARD a0=%x\n", a0);
 	PSXBIOS_LOG("psxBios_%s: %x\n", biosB0n[0x4a], a0);
 	write_chain(ram32 + A_PADCRD_CHN_E/4, 0, 0x49bc, 0x4a4c);
 	//card_error = 0;
@@ -2973,6 +3034,7 @@ void psxBios_InitCARD() { // 4a
 }
 
 void psxBios_StartCARD() { // 4b
+	CARD_LOG("[card] StartCARD\n");
 	PSXBIOS_LOG("psxBios_%s\n", biosB0n[0x4b]);
 	psxBios_SysDeqIntRP_(2, A_PADCRD_CHN_E);
 	psxBios_SysEnqIntRP_(2, A_PADCRD_CHN_E);
@@ -3035,6 +3097,7 @@ static void psxBios__card_read() { // 0x4f
 	void *pa2 = Ra2;
 	int port;
 
+	CARD_LOG("[card] _card_read a0=%x sector=%x\n", a0, a1);
 	PSXBIOS_LOG("psxBios_%s %x,%x,%x\n", biosB0n[0x4f], a0, a1, a2);
 	if (a1 > 0x400)
 	{
@@ -3153,6 +3216,7 @@ static void psxBios_ChangeClearPad() { // 5b
 
 static void psxBios__card_status() { // 5c
 	u8 s = loadRam8(A_CARD_STATUS1 + a0);
+	CARD_LOG("[card] _card_status %x -> %x\n", a0, s);
 	PSXBIOS_LOG("psxBios_%s %x -> %x\n", biosB0n[0x5c], a0, s);
 
 	mips_return_c(s, 5);
@@ -3167,6 +3231,116 @@ static void psxBios__card_wait() { // 5d
 		//log_unhandled("%s %x\n", __func__, s);
 
 	mips_return_c(s, 11);
+}
+
+static u32 wiiu_card_fds;
+static int wiiu_card_ff;
+
+static void wiiu_card_deliver(void)
+{
+	u32 len = loadRam32(A_TT_EvCB + 4);
+	if (len == 0 || len > 0x4000)
+		return;
+	DeliverEvent(0xf0000011, 0x0004);
+	DeliverEvent(0xf4000001, 0x0004);
+}
+
+static void wiiu_card_mark_done(void)
+{
+	storeRam32(0x1b9d0, 1);
+}
+
+int wiiu_card_bioscall(void)
+{
+	u32 f = t1 & 0xff;
+
+	if (pc0 == 0xb0) {
+		switch (f) {
+		case 0x32:
+			if (Ra0 == INVALID_PTR ||
+			    (strncmp(Ra0, "bu00", 4) && strncmp(Ra0, "bu10", 4)))
+				return 0;
+			psxBios_open();
+			if ((int)v0 >= 0)
+				wiiu_card_fds |= 1u << v0;
+			wiiu_card_deliver();
+			return 1;
+		case 0x33:
+			if (!(wiiu_card_fds & (1u << a0)))
+				return 0;
+			psxBios_lseek();
+			return 1;
+		case 0x34:
+			if (!(wiiu_card_fds & (1u << a0)))
+				return 0;
+			psxBios_read();
+			wiiu_card_deliver();
+			return 1;
+		case 0x35:
+			if (!(wiiu_card_fds & (1u << a0)))
+				return 0;
+			psxBios_write();
+			wiiu_card_deliver();
+			return 1;
+		case 0x36:
+			if (!(wiiu_card_fds & (1u << a0)))
+				return 0;
+			wiiu_card_fds &= ~(1u << a0);
+			psxBios_close();
+			return 1;
+		case 0x41:
+			if (Ra0 == INVALID_PTR ||
+			    (strncmp(Ra0, "bu00", 4) && strncmp(Ra0, "bu10", 4)))
+				return 0;
+			psxBios_format();
+			wiiu_card_deliver();
+			return 1;
+		case 0x42:
+			if (Ra0 == INVALID_PTR ||
+			    (strncmp(Ra0, "bu00", 4) && strncmp(Ra0, "bu10", 4)))
+				return 0;
+			psxBios_firstfile();
+			wiiu_card_ff = 1;
+			wiiu_card_deliver();
+			return 1;
+		case 0x43:
+			if (!wiiu_card_ff)
+				return 0;
+			psxBios_nextfile();
+			wiiu_card_deliver();
+			return 1;
+		case 0x45:
+			if (Ra0 == INVALID_PTR ||
+			    (strncmp(Ra0, "bu00", 4) && strncmp(Ra0, "bu10", 4)))
+				return 0;
+			psxBios_delete();
+			wiiu_card_deliver();
+			return 1;
+		case 0x4a:
+		case 0x4b:
+		case 0x4c:
+			wiiu_card_mark_done();
+			wiiu_card_deliver();
+			mips_return(1);
+			return 1;
+		default:
+			return 0;
+		}
+	}
+	if (pc0 == 0xa0) {
+		switch (f) {
+		case 0xab:
+		case 0xac:
+		case 0xad:
+			wiiu_card_mark_done();
+			wiiu_card_deliver();
+			mips_return(1);
+			return 1;
+		default:
+			return 0;
+		}
+	}
+	return 0;
 }
 
 static void psxBios__card_info() { // A ab
@@ -3191,6 +3365,8 @@ static void psxBios__card_info() { // A ab
 	if (McdDisable[0] && McdDisable[1])
 		ret = 0x0100;
 
+	CARD_LOG("[card] _card_info a0=%x port=%x ret=%x mcd_dis=%d/%d\n",
+		a0, port, ret, McdDisable[0], McdDisable[1]);
 	if (ret == 4) {
 		// deliver from card_vint_handler()
 		storeRam8(A_CARD_STATUS1 + port, 8); // busy/info
@@ -3203,6 +3379,7 @@ static void psxBios__card_info() { // A ab
 }
 
 static void psxBios__card_load() { // A ac
+	CARD_LOG("[card] _card_load a0=%x\n", a0);
 	PSXBIOS_LOG("psxBios_%s %02x\n", biosA0n[0xac], a0);
 
 	storeRam32(A_CARD_ACHAN, a0);
@@ -3244,6 +3421,7 @@ static void card_vint_handler(void) {
 	//card_state_machine = 0;
 	//card_error_flag = 0;
 	handler = loadRam32(A_CARD_HANDLER);
+	CARD_LOG("[card] vint sel=%d status=%x handler=%x\n", select, status, handler);
 	switch (handler) {
 	case CARD_HARDLER_INFO:
 		DeliverEvent(0xf4000001, 4);
@@ -4433,6 +4611,7 @@ static void hleA0() {
 	u32 call = t1 & 0xff;
 	u32 entry = loadRam32(A_A0_TABLE + call * 4);
 
+	if (call < 256u) LOGCALL(wiiu_a0_seen, "[a0] ", call);
 	use_cycles(4+7);
 	if (call < 192 && entry != A_A0_TRAPS + call * 4) {
 		PSXBIOS_LOG("custom A%02x %s(0x%x, )  addr=%08x ra=%08x\n",
@@ -4453,6 +4632,7 @@ static void hleB0() {
 	u32 entry = loadRam32(A_B0_TABLE + call * 4);
 	int is_custom = 0;
 
+	if (call < 256u) LOGCALL(wiiu_b0_seen, "[b0] ", call);
 	use_cycles(4+7);
 	if (call == 0x5b)
 		is_custom = entry != A_B0_5B_TRAP;
@@ -4493,6 +4673,7 @@ static void hleC0() {
 
 static void hleA0t() {
 	u32 call = (pc0 - A_A0_TRAPS) / 4 - 1;
+	if (call < 256u) LOGCALL(wiiu_a0_seen, "[a0t] ", call);
 	if (call >= 256u || !biosA0[call]) {
 		//log_unhandled("unexpected A trap @%08x ra=%08x\n", pc0 - 4, ra);
 		mips_return_void_c(1000);
@@ -4508,6 +4689,7 @@ static void hleB0t() {
 	u32 call = (pc0 - A_B0_TRAPS) / 4 - 1;
 	if (pc0 - 4 == A_B0_5B_TRAP)
 		call = 0x5b;
+	if (call < 256u) LOGCALL(wiiu_b0_seen, "[b0t] ", call);
 	if (call >= 256u || !biosB0[call]) {
 		//log_unhandled("unexpected B trap @%08x ra=%08x\n", pc0 - 4, ra);
 		mips_return_void_c(1000);
@@ -4613,6 +4795,7 @@ void psxBiosCheckExe(u32 t_addr, u32 t_size, int loading_state)
 
 void psxBiosCheckBranch(void)
 {
+#ifndef __WIIU__
 #if 1
 	// vsync HLE hack
 	static u32 cycles_prev, v0_prev;
@@ -4634,6 +4817,7 @@ void psxBiosCheckBranch(void)
 	v0 -= loops;
 	psxRegs.cycle += loops * cycles_passed;
 	//printf("c %4u %d\n", loops, cycles_passed);
+#endif
 #endif
 }
 

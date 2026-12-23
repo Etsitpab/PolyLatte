@@ -41,26 +41,42 @@
 /* Ryan TODO: I'd rather not use GLib in here */
 
 #include <malloc.h>
-#include <gccore.h>
+#include "Gamecube/platform/wiiu/wiiu_paths.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include "psxmem.h"
 #include "r3000a.h"
 #include "psxhw.h"
+#include "Gamecube/wiiSXconfig.h"
+#include "Gamecube/DEBUG.h"
+
+#ifndef __WIIU__
+#include <gccore.h>
 #include "Gamecube/fileBrowser/fileBrowser.h"
 #include "Gamecube/fileBrowser/fileBrowser-libfat.h"
 #include "Gamecube/fileBrowser/fileBrowser-CARD.h"
 #include "Gamecube/fileBrowser/fileBrowser-DVD.h"
-#include "Gamecube/wiiSXconfig.h"
-#include "Gamecube/DEBUG.h"
-
 #include "Gamecube/vm/vm.h"
-
-bool lightrec_mmap_inited = false;
-
 #include <ogc/machine/processor.h>
 #include <ogc/cast.h>
 #include <ogc/cache.h>
+#endif
 
+#ifdef __WIIU__
+#define GQR3            915
+#define GQR4            916
+#define GQR5            917
+#define GQR6            918
+#define GQR_TYPE_F32    0
+#define GQR_TYPE_U8     4
+#define GQR_TYPE_U16    5
+#define GQR_TYPE_S8     6
+#define GQR_TYPE_S16    7
+#endif
+
+bool lightrec_mmap_inited = false;
+
+#ifndef __WIIU__
 void CAST_SetGQR(s32 GQR, u32 typeL, s32 scaleL)
 {
 	//register u32 val = ((((scaleL)<<8)) | (typeL));
@@ -68,6 +84,22 @@ void CAST_SetGQR(s32 GQR, u32 typeL, s32 scaleL)
 	register u32 val = (((scaleL) << 24) | ((typeL) << 16) | ((scaleL) << 8) | (typeL));
 	__set_gqr(GQR,val);
 }
+#else
+void CAST_SetGQR(s32 GQR, u32 typeL, s32 scaleL)
+{
+	register u32 val = (((scaleL) << 24) | ((typeL) << 16) | ((scaleL) << 8) | (typeL));
+	switch (GQR) {
+	case 912: __asm__ volatile("mtspr 912,%0" :: "b"(val)); break;
+	case 913: __asm__ volatile("mtspr 913,%0" :: "b"(val)); break;
+	case 914: __asm__ volatile("mtspr 914,%0" :: "b"(val)); break;
+	case 915: __asm__ volatile("mtspr 915,%0" :: "b"(val)); break;
+	case 916: __asm__ volatile("mtspr 916,%0" :: "b"(val)); break;
+	case 917: __asm__ volatile("mtspr 917,%0" :: "b"(val)); break;
+	case 918: __asm__ volatile("mtspr 918,%0" :: "b"(val)); break;
+	case 919: __asm__ volatile("mtspr 919,%0" :: "b"(val)); break;
+	}
+}
+#endif
 
 extern void SysMessage(char *fmt, ...);
 
@@ -87,14 +119,26 @@ u8* psxMemWLUT[0x10000] __attribute__((aligned(32)));
 u8* psxMemRLUT[0x10000] __attribute__((aligned(32)));
 
 #define BUF_SIZE 0x400000 // 4 MiB code buffer for Lightrec and DYNAREC
+#ifndef __WIIU__
 static char *recBuffer = (char*)LIGHTREC_BUF_LO;
+#else
+static char *recBuffer = NULL;
+#endif
 
 int psxMemInit() {
 	int i;
 
+#ifdef __WIIU__
+	extern int wiiu_lr_vm_setup(void);
+	extern u32 wiiu_lr_vabase;
+	if (wiiu_lr_vm_setup() != 0)
+#endif
+	{
 	psxP = &psxM[0x200000];
 	psxH = &psxM[0x210000];
+	}
 
+#ifndef __WIIU__
     if (Config.Cpu == DYNACORE_DYNAREC) // Lightrec
 	{
 		if (!lightrec_mmap_inited)
@@ -120,6 +164,7 @@ int psxMemInit() {
 			lightrec_mmap_inited = true;
         }
 	}
+#endif
 
 	memset(psxMemRLUT, 0, 0x10000 * sizeof(void*));
 	memset(psxMemWLUT, 0, 0x10000 * sizeof(void*));
@@ -149,15 +194,7 @@ int psxMemInit() {
 	psxMemWLUT[0x1f00] = 0;
 	psxMemWLUT[0x1f80] = (u8 *)psxH;
 
-    // enable HID2(PSE)
-    u32 hid2 = mfhid2();
-    mthid2(hid2 | 0x20000000);
-
     //CAST_SetGQR(GQR2, GQR_TYPE_S16, 0);
-    CAST_SetGQR(GQR3, GQR_TYPE_S16, 0);
-    CAST_SetGQR(GQR4, GQR_TYPE_U16, 0); // set GQR4 load u16 => float
-    CAST_SetGQR(GQR5, GQR_TYPE_S16, 12); // set GQR4 load s16 => float >> 12
-    CAST_SetGQR(GQR6, GQR_TYPE_S16, 8); // set GQR4 load s16 => float >> 8
     //CAST_SetGQR(GQR7, GQR_TYPE_S16, 0);
 
     //DCEnable();
@@ -195,6 +232,7 @@ void psxMemReset() {
   	}
 	}*/
 
+#ifndef __WIIU__
 	biosFile->offset = 0; //must reset otherwise the if statement will fail!
     if (biosFile_readFile(biosFile, &temp, 4) == 4) {  //bios file exists
        biosFile->offset = 0;
@@ -211,6 +249,122 @@ void psxMemReset() {
 	else {
 	    Config.HLE = BIOS_USER_DEFINED;
 	}
+#else
+	{
+		static unsigned bios_crc_table[256];
+		static int bios_crc_init = 0;
+		extern void wiiu_mark(const char *);
+		struct bios_id { unsigned crc; const char *name, *region; };
+		static const struct bios_id bios_ids[] = {
+			{ 0x37157331u, "SCPH1001", "USA" },
+			{ 0, NULL, NULL }
+		};
+		const char *bios_id_name = NULL, *bios_id_region = NULL;
+		unsigned bios_crc = 0;
+		if (!bios_crc_init) {
+			for (unsigned n = 0; n < 256; n++) {
+				unsigned c = n;
+				for (int k = 0; k < 8; k++)
+					c = (c & 1) ? 0xedb88320u ^ (c >> 1) : (c >> 1);
+				bios_crc_table[n] = c;
+			}
+			bios_crc_init = 1;
+		}
+#ifdef WIIU_EMBED_BIOS
+		#include "Gamecube/platform/wiiu/wiiu_bios.h"
+#endif
+		extern const char *wiiu_get_sd_path(void);
+		extern const char *wiiu_get_content_path(void);
+		extern int wiiu_load_bios(const char *base, const char *name, void *dest, size_t size);
+
+		static const char *biosNames[] = {
+			"SCPH1001.BIN", "SCPH1002.BIN", "SCPH1003.BIN",
+			"scph1001.bin", "scph1002.bin", "scph1003.bin",
+			NULL
+		};
+		static const char *bases[] = {
+			NULL,
+			NULL,
+			NULL
+		};
+		bases[0] = wiiu_get_sd_path();
+		bases[1] = wiiu_get_content_path();
+
+		int loaded = 0;
+		char path[256];
+		{
+			FILE *sf = fopen(WS_SD_ROOT "/bios_sel.txt", "r");
+			char sel[64] = {0};
+			if (sf) {
+				if (fscanf(sf, "%63s", sel) == 1 && sel[0] &&
+				    strcmp(sel, "default") != 0) {
+					for (int b = 0; bases[b] && !loaded; b++)
+						if (wiiu_load_bios(bases[b], sel, psxR, 0x80000)) {
+							snprintf(path, sizeof(path), "%s/" WS_SD_DIR "/bios/%s", bases[b], sel);
+							SysPrintf("[WiiStation] loaded BIOS (menu sel) from %s\n", path);
+							loaded = 1;
+						}
+				}
+				fclose(sf);
+			}
+		}
+		for (int b = 0; bases[b] && !loaded; b++) {
+			for (int i = 0; biosNames[i] && !loaded; i++) {
+				snprintf(path, sizeof(path), "%s/" WS_SD_DIR "/bios/%s", bases[b], biosNames[i]);
+				if (wiiu_load_bios(bases[b], biosNames[i], psxR, 0x80000)) {
+					SysPrintf("[WiiStation] loaded BIOS from %s\n", path);
+					loaded = 1;
+				}
+			}
+		}
+		if (!loaded) {
+#ifdef WIIU_EMBED_BIOS
+			SysPrintf("[WiiStation] BIOS file not found on SD or content, using embedded BIOS\n");
+			memcpy(psxR, wiiu_bios_scp1001, 0x80000);
+			Config.HLE = BIOS_USER_DEFINED;
+#else
+			SysPrintf("[WiiStation] no BIOS found — running HLE. "
+				"Drop a dump at " WS_SD_DIR "/bios/SCPH1001.BIN "
+				"(SCPH1002/1003 also accepted, SD or content root)\n");
+			Config.HLE = BIOS_HLE;
+#endif
+		} else
+			Config.HLE = BIOS_USER_DEFINED;
+		if (Config.HLE != BIOS_HLE) {
+			bios_crc = 0xffffffffu;
+			{
+				const unsigned char *b = (const unsigned char *)psxR;
+				for (int n = 0; n < 0x80000; n++)
+					bios_crc = bios_crc_table[(bios_crc ^ b[n]) & 0xff] ^
+						(bios_crc >> 8);
+				bios_crc ^= 0xffffffffu;
+			}
+			for (int i = 0; bios_ids[i].name; i++)
+				if (bios_ids[i].crc == bios_crc) {
+					bios_id_name = bios_ids[i].name;
+					bios_id_region = bios_ids[i].region;
+					break;
+				}
+			if (bios_id_name)
+				SysPrintf("[WiiStation] BIOS id %s (%s) crc32=%08x\n",
+					bios_id_name, bios_id_region, bios_crc);
+			else
+				SysPrintf("[WiiStation] BIOS id UNKNOWN crc32=%08x — "
+					"unverified dump; known-good is SCPH1001\n",
+					bios_crc);
+			{ static int bios_marked = 0;
+			  if (!bios_marked) {
+				bios_marked = 1;
+				char bm[64];
+				snprintf(bm, sizeof(bm), "bios=%s",
+					bios_id_name ? bios_id_name : "unknown");
+				wiiu_mark(bm); } }
+		} else {
+			static int hle_marked = 0;
+			if (!hle_marked) { hle_marked = 1; wiiu_mark("bios=hle"); }
+		}
+	}
+#endif
 	// upd xjsxjs197 end
 }
 
@@ -318,9 +472,23 @@ u32 psxMemRead32(u32 mem) {
 	}
 }
 
+#ifdef __WIIU__
+static inline void wiiu_card_watch(u32 mem, u32 value, int sz) {
+	extern int wiiu_mcd_trace;
+	u32 p = mem & 0x1fffff;
+	if (!wiiu_mcd_trace) return;
+	if (p >= 0x74c0 && p < 0x7600)
+		SysPrintf("[cwr] pc=%08x %s %08x=%0*x\n", psxRegs.pc,
+			sz==1?"sb":sz==2?"sh":"sw", mem, sz*2, value);
+}
+#else
+#define wiiu_card_watch(m,v,s) do{}while(0)
+#endif
+
 void psxMemWrite8(u32 mem, u32 value) {
 	u32 t;
 
+	wiiu_card_watch(mem, value, 1);
 	t = mem >> 16;
 	if (t == 0x1f80 || t == 0x9f80 || t == 0xbf80) {
 		if ((mem & 0xffff) < 0x400)
@@ -345,6 +513,7 @@ void psxMemWrite8(u32 mem, u32 value) {
 void psxMemWrite16(u32 mem, u32 value) {
 	u32 t;
 
+	wiiu_card_watch(mem, value, 2);
 	t = mem >> 16;
 	if (t == 0x1f80 || t == 0x9f80 || t == 0xbf80) {
 		if ((mem & 0xffff) < 0x400)
@@ -375,6 +544,7 @@ void psxMemWrite16(u32 mem, u32 value) {
 void psxMemWrite32(u32 mem, u32 value) {
 	u32 t;
 
+	wiiu_card_watch(mem, value, 4);
 //	if ((mem&0x1fffff) == 0x71E18 || value == 0x48088800) SysPrintf("t2fix!!\n");
 	t = mem >> 16;
 	if (t == 0x1f80 || t == 0x9f80 || t == 0xbf80) {

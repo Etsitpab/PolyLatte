@@ -1,2 +1,3 @@
 *.o
 *.so*
+obj/WiiU/.ws_dev

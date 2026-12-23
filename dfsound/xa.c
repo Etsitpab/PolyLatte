@@ -73,6 +73,11 @@ INLINE void SkipCD(int ns_to, int decode_pos)
  spu.XALastVal = 0;
 }
 
+#ifdef __WIIU__
+extern unsigned int wiiu_mixcd_call, wiiu_mixcd_smp, wiiu_xa_pending;
+extern unsigned long long wiiu_xav_lum, wiiu_mixout_lum;
+#endif
+
 INLINE void MixCD(int *SSumLR, int *RVB, int ns_to, int decode_pos)
 {
  int vll = spu.iLeftXAVol * spu.cdv.ll >> 7;
@@ -90,9 +95,16 @@ INLINE void MixCD(int *SSumLR, int *RVB, int ns_to, int decode_pos)
   SkipCD(ns_to, decode_pos);
   return;
  }
+#ifdef __WIIU__
+ wiiu_mixcd_call++;
+ if (spu.XAPlay != spu.XAFeed) wiiu_xa_pending++;
+#endif
 
  if(spu.XAPlay != spu.XAFeed || spu.XARepeat > 0)
  {
+#ifdef __WIIU__
+  wiiu_mixcd_smp += ns_to;
+#endif
   if(spu.XAPlay == spu.XAFeed)
    spu.XARepeat--;
 
@@ -104,6 +116,10 @@ INLINE void MixCD(int *SSumLR, int *RVB, int ns_to, int decode_pos)
     l1 = (short)v, r1 = (short)(v >> 16);
     l = (l1 * vll + r1 * vrl) >> 15;
     r = (r1 * vrr + l1 * vlr) >> 15;
+#ifdef __WIIU__
+    wiiu_xav_lum += (unsigned)(l1 < 0 ? -l1 : l1) + (unsigned)(r1 < 0 ? -r1 : r1);
+    wiiu_mixout_lum += (unsigned)(l < 0 ? -l : l) + (unsigned)(r < 0 ? -r : r);
+#endif
     ssat32_to_16(l);
     ssat32_to_16(r);
     if (spu.spuCtrl & CTRL_CD)

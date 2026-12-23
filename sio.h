@@ -82,6 +82,8 @@ extern int SaveMcdByNum(int mcd);
 
 extern int SaveMcd(int mcd, fileBrowser_file *savepath);
 extern int SaveMcds(fileBrowser_file *mcd1, fileBrowser_file *mcd2);
+extern void sio_format_card(char *cardData);
+extern void sio_format_all_cards(void);
 extern bool CreateMcd(int slot, fileBrowser_file *mcd);
 extern void ConvertMcd(char *mcd, char *data);
 

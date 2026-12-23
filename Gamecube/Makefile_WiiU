@@ -1,0 +1,246 @@
+ifeq ($(strip $(DEVKITPPC)),)
+$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>devkitPPC")
+endif
+
+include $(DEVKITPRO)/wut/share/wut_rules
+
+TARGET		:=	WiiSXRX_WiiU
+BUILD		:=	build-wiiu
+export PROJECT_ROOT	?=	$(CURDIR)/..
+
+EXCLUDE_WIIU	:=	GamecubeMain.cpp \
+				controller-Classic.c \
+				controller-WiimoteNunchuk.c \
+				controller-WUPC.c \
+				controller-WiiDRC.c \
+				controller-WiiUPro.c \
+				GraphicsGX.cpp \
+				Gui.cpp \
+				InputManager.cpp \
+				CursorManager.cpp \
+				FocusManager.cpp \
+				GuiResources.cpp \
+				InputStatusBar.cpp \
+				MessageBox.cpp \
+				IPLFont.cpp \
+				MainFrame.cpp \
+				MenuResources.S \
+				LoadRomFrame.cpp \
+				SettingsFrame.cpp \
+				ConfigureInputFrame.cpp \
+				ConfigureButtonsFrame.cpp \
+				FileBrowserFrame.cpp \
+				fileBrowser-CARD.c \
+				fileBrowser-DVD.c \
+				fileBrowser-SMB.c \
+				fileBrowser-libfat.c \
+				usb2storage.c \
+				mload.c \
+				vi_encoder.c \
+				gc_dvd.c \
+				PadSSSPSX.c \
+				PadWiiSX.c \
+				PlugPAD.c \
+				PlugGPU.c \
+				Plugin.c \
+				plugins.c \
+				profile.c \
+				mem2_manager.c \
+				drawGX.c \
+				drawGX2_inc.c \
+				cube.c \
+				pR3000A.c
+
+SOURCES		:=	../lang ../fonts \
+				.. \
+				../gpulib/ ../SoftGPU/ \
+				../dfsound/ ../ppc ./platform/wiiu
+
+DATA		:=	data
+
+INCLUDES	:=	../
+
+export PKG_CONFIG_PATH := $(PORTLIBS_PATH)/wiiu/lib/pkgconfig:$(PORTLIBS_PATH)/ppc/lib/pkgconfig
+SDL2_WIIU_PREFIX	?=	$(PROJECT_ROOT)/deps/sdl2-wiiu/prefix
+SDL_CFLAGS		:=	-I$(SDL2_WIIU_PREFIX)/include -I$(SDL2_WIIU_PREFIX)/include/SDL2 \
+					$(shell $(PORTLIBS_PATH)/wiiu/bin/powerpc-eabi-pkg-config --cflags sdl2 2>/dev/null)
+SDL_LIBS		:=	$(SDL2_WIIU_PREFIX)/lib/libSDL2.a \
+					$(filter-out -lSDL2,$(shell $(PORTLIBS_PATH)/wiiu/bin/powerpc-eabi-pkg-config --libs sdl2 2>/dev/null))
+SDL_MIXER_LIBS	:=	$(shell $(PORTLIBS_PATH)/wiiu/bin/powerpc-eabi-pkg-config --libs SDL2_mixer 2>/dev/null)
+PNG_CFLAGS		:=	$(shell $(PORTLIBS_PATH)/ppc/bin/powerpc-eabi-pkg-config --cflags libpng16 2>/dev/null)
+PNG_LIBS		:=	$(shell $(PORTLIBS_PATH)/ppc/bin/powerpc-eabi-pkg-config --libs libpng16 2>/dev/null)
+
+ifeq ($(WS_EMBED_BIOS),1)
+ifneq ($(wildcard $(PROJECT_ROOT)/Gamecube/platform/wiiu/wiiu_bios.h),)
+CFLAGS_EXTRA	+=	-DWIIU_EMBED_BIOS
+endif
+endif
+
+WS_OLEVEL	?=	-O2
+
+CFLAGS	=	-g $(WS_OLEVEL) -w -Wno-stringop-truncation -Wno-strict-aliasing -Wno-misleading-indentation -fpermissive $(MACHDEP) $(SDL_CFLAGS) $(INCLUDE) $(PNG_CFLAGS) $(CFLAGS_EXTRA) -DUSE_LIBCHDR \
+		  -D__WIIU__ -D__ppc__ -D__BIG_ENDIAN__ -DBIG_ENDIAN -D__powerpc__ -DCPU_IS_BIG_ENDIAN=1 -DWORDS_BIGENDIAN=1 -DPACKAGE_VERSION=\"1.3.2\" -DHAVE_LROUND \
+		  -D_GNU_SOURCE \
+		  -include $(PROJECT_ROOT)/Gamecube/platform/wiiu/sdl12_compat.h
+
+CFLAGS	+=	-ffile-prefix-map=$(abspath $(PROJECT_ROOT))=.
+
+CXXFLAGS	=	$(CFLAGS)
+
+ASFLAGS :=
+
+LDFLAGS	=	-g $(MACHDEP) $(RPXSPECS) -Wl,-Map,$(notdir $@).map \
+		-Wl,--wrap,GX2SetTVBuffer -Wl,--wrap,GX2SetDRCBuffer \
+		-Wl,--wrap,GX2SetTVScale -Wl,--wrap,GX2SetDRCScale \
+		-Wl,--wrap,GX2SetTVEnable -Wl,--wrap,GX2SetDRCEnable
+
+LDFLAGS	+=	-Wl,--wrap,fopen
+
+LIBS	:=	$(SDL_LIBS) $(SDL_MIXER_LIBS) $(PNG_LIBS) \
+			-lm -lz \
+			-llightrecNoLog -llightning -lchdr
+
+LIBDIRS	:=	$(PORTLIBS) $(WUT_ROOT) $(PROJECT_ROOT)/deps/lightning-wiiu
+
+ifneq ($(BUILD),$(notdir $(CURDIR)))
+
+export OUTPUT	:=	$(CURDIR)/$(TARGET)
+
+MENU_ATLAS_DIR	:=	../third_party/wiiu-common/ui/core
+export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
+					$(CURDIR)/$(MENU_ATLAS_DIR) \
+					$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+
+export DEPSDIR	:=	$(CURDIR)/$(BUILD)
+
+LANGFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.lang)))
+FONTFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.dat)))
+CFILES		:=	$(filter-out $(EXCLUDE_WIIU),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))))
+CPPFILES	:=	$(filter-out $(EXCLUDE_WIIU),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))) \
+				wui_font_atlas.cpp wui_pad.cpp
+sFILES		:=	$(filter-out $(EXCLUDE_WIIU),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s))))
+SFILES		:=	$(filter-out $(EXCLUDE_WIIU),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S))))
+BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+
+ifeq ($(strip $(CPPFILES)),)
+	export LD	:=	$(CC)
+else
+	export LD	:=	$(CXX)
+endif
+
+export OFILES	:=	$(addsuffix .o,$(BINFILES)) \
+                    $(FONTFILES:.dat=.dat.o) \
+                    $(LANGFILES:.lang=.lang.o) \
+					$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) \
+					$(sFILES:.s=.o) $(SFILES:.S=.o)
+
+export INCLUDE	:=	-I$(CURDIR)/platform/wiiu \
+					-I$(CURDIR)/$(MENU_ATLAS_DIR) \
+					$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+					$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+					-I$(CURDIR)/$(BUILD) \
+					-I$(CURDIR)/..
+
+export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib) \
+					-L$(DEVKITPRO)/wut/lib \
+					-L../../deps/lightrec/lib \
+					-L../../deps/libchdr/lib \
+					-L../../deps/opengx/lib
+
+export OUTPUT	:=	$(CURDIR)/$(TARGET)
+
+WUHBTOOL	:=	$(DEVKITPRO)/tools/bin/wuhbtool
+
+.PHONY: $(BUILD) clean wuhb buildid
+
+empty		:=
+space		:=	$(empty) $(empty)
+WS_GIT_REV	:=	$(shell git -C $(PROJECT_ROOT) rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+WS_GIT_DIRTY	:=	$(shell git -C $(PROJECT_ROOT) status --porcelain --untracked-files=no -- . ':!docs' ':!tools' ':!perf' 2>/dev/null | head -1 | wc -l)
+WS_FLAGS_ID	:=	$(shell printf '%s' '$(subst $(abspath $(PROJECT_ROOT)),.,$(subst $(PROJECT_ROOT),.,$(CFLAGS) $(LDFLAGS)))' | sha1sum | cut -c1-8)
+WS_VERSION	?=	1.0
+WS_OPT		:=	$(subst $(space),+,$(strip $(filter -O% -flto%,$(CFLAGS))))
+BUILDID_H	:=	$(BUILD)/wiiu_buildid.h
+
+.DEFAULT_GOAL	:=	$(BUILD)
+
+buildid:
+	@[ -d $(BUILD) ] || mkdir -p $(BUILD)
+	@printf '%s\n' '#define WS_GIT_REV "$(WS_GIT_REV)"' \
+		'#define WS_GIT_DIRTY $(WS_GIT_DIRTY)' \
+		'#define WS_FLAGS_ID "$(WS_FLAGS_ID)"' \
+		'#define WS_OPT "$(WS_OPT)"' \
+		'#define WS_VERSION "$(WS_VERSION)"' > $(BUILDID_H).tmp
+	@cmp -s $(BUILDID_H).tmp $(BUILDID_H) && rm -f $(BUILDID_H).tmp || mv $(BUILDID_H).tmp $(BUILDID_H)
+
+SHADER_INCS	:=	shaders/psx_blit.inc shaders/psx_op.inc \
+			shaders/psx_rgba.inc \
+			shaders/psx_menu.inc  shaders/psx_p16.inc \
+			shaders/psx_opf.inc shaders/psx_opfn.inc \
+			shaders/psx_op16.inc shaders/psx_opf16.inc shaders/psx_opfn16.inc \
+			shaders/psx_mkk1.inc shaders/psx_mkk116.inc \
+			shaders/psx_opv1b.inc shaders/psx_opv1b16.inc shaders/psx_opv1t.inc shaders/psx_opv1t16.inc shaders/psx_opv1bt.inc shaders/psx_opv1bt16.inc \
+			shaders/psx_opv0m.inc shaders/psx_opv0m16.inc \
+			shaders/psx_opv1fa.inc shaders/psx_opv1fa16.inc \
+			shaders/psx_opv1p.inc shaders/psx_opv1p16.inc shaders/psx_opv1e.inc shaders/psx_opv1e16.inc \
+			shaders/psx_opv1sv.inc shaders/psx_opv1sv16.inc shaders/psx_opv1sn.inc shaders/psx_opv1sn16.inc \
+			shaders/psx_opv1fasv.inc shaders/psx_opv1fasv16.inc shaders/psx_opv1fasn.inc shaders/psx_opv1fasn16.inc \
+			shaders/psx_opv1fab.inc shaders/psx_opv1fab16.inc shaders/psx_opv1fabsv.inc shaders/psx_opv1fabsv16.inc shaders/psx_opv1fabsn.inc shaders/psx_opv1fabsn16.inc \
+			shaders/psx_opv1fxsv16.inc shaders/psx_opv1fxsv16k4d.inc shaders/psx_opv1fxsv16k4n.inc shaders/psx_opv1fxbsv16.inc shaders/psx_opv1fxbsv16k4d.inc shaders/psx_opv1fxbsv16k4n.inc \
+			shaders/psx_opu0.inc shaders/psx_opu016.inc shaders/psx_opv0mh.inc shaders/psx_opv0mh16.inc
+
+.PHONY: lightning
+lightning:
+	@$(MAKE) --no-print-directory -C $(PROJECT_ROOT)/deps/lightning-wiiu -f Makefile_WiiU
+
+.PHONY: libchdr
+libchdr:
+	@$(MAKE) --no-print-directory -C $(PROJECT_ROOT)/deps/libchdr -f Makefile_WiiU
+
+.PHONY: lightrec
+lightrec: lightning
+	@$(MAKE) --no-print-directory -C $(PROJECT_ROOT)/deps/lightrec -f Makefile_WiiU
+
+$(BUILD): $(SHADER_INCS) buildid lightrec libchdr
+	@[ -d $@ ] || mkdir -p $@
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile_WiiU -j4
+	@echo built ... $(notdir $(OUTPUT)).rpx
+	@$(WUHBTOOL) $(OUTPUT).rpx $(OUTPUT).wuhb --name="PolyLatte" \
+		--short-name="PolyLatte" --author="Etsitpab" \
+		--icon=$(CURDIR)/release/apps/WiiStation/icon_wuhb.png \
+		--tv-image=$(CURDIR)/release/apps/WiiStation/splash_tv.png \
+		--drc-image=$(CURDIR)/release/apps/WiiStation/splash_drc.png 2>/dev/null \
+		&& echo built ... $(notdir $(OUTPUT)).wuhb \
+		|| echo "wuhb skipped (wuhbtool not found)"
+
+wuhb: $(BUILD)
+
+clean:
+	@echo clean ...
+	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).rpx $(OUTPUT).wuhb
+
+else
+
+DEPENDS	:=	$(OFILES:.o=.d)
+
+$(OUTPUT).rpx: $(OUTPUT).elf
+$(OUTPUT).elf: $(OFILES) $(SDL2_WIIU_PREFIX)/lib/libSDL2.a \
+		$(PROJECT_ROOT)/deps/lightrec/lib/liblightrecNoLog.a \
+		$(PROJECT_ROOT)/deps/lightning-wiiu/lib/liblightning.a \
+		$(PROJECT_ROOT)/deps/libchdr/lib/libchdr.a
+
+%.jpg.o	:	%.jpg
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.lang.o : %.lang
+	@echo $(notdir $<)
+	$(bin2o)
+
+%.dat.o : %.dat
+	@echo $(notdir $<)
+	$(bin2o)
+
+-include $(DEPENDS)
+
+endif

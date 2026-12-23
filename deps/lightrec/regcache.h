@@ -93,6 +93,9 @@ struct native_register * lightrec_regcache_enter_branch(struct regcache *cache);
 void lightrec_regcache_leave_branch(struct regcache *cache,
 			struct native_register *regs);
 
+int lightrec_regcache_diff(struct regcache *cache,
+			   const struct native_register *snap);
+
 struct regcache * lightrec_regcache_init(struct lightrec_state *state);
 void lightrec_free_regcache(struct regcache *cache);
 

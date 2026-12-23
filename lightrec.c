@@ -1,3 +1,7 @@
+#if defined(__WIIU__)
+#include <wut.h>
+#endif
+
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,8 +19,22 @@
 #include "r3000a.h"
 #include "psxinterpreter.h"
 #include "psxhle.h"
+#if defined(__WIIU__)
+#include <coreinit/cache.h>
+#include <coreinit/codegen.h>
+#include <coreinit/core.h>
+#include <coreinit/memorymap.h>
+#include <malloc.h>
+#include <coreinit/time.h>
+#include "Gamecube/platform/wiiu/wiiu_ctr.h"
+#include "Gamecube/platform/wiiu/wiiu_cfg.h"
+extern OSTime wiiu_tb_now(void);
+extern u64 wiiu_tb_us(OSTime dt);
+extern void wiiu_log_write_safe(const char *);
+#else
 #include "Gamecube/MEM2.h"
 #include "Gamecube/PadSSSPSX.h"
+#endif
 #include "deps/lightrec/lightrec.h"
 
 #define ARRAY_SIZE(x) (sizeof(x) ? sizeof(x) / sizeof((x)[0]) : 0)
@@ -30,17 +48,46 @@
 #endif
 
 #define BUF_SIZE 0x400000 // 4 MiB code buffer for Lightrec and DYNAREC
-static s8* code_buffer = (s8*)LIGHTREC_BUF_LO;
+static s8 *code_buffer = NULL;
+#if defined(__WIIU__)
+static s8 code_buffer_array[BUF_SIZE] __attribute__((section(".text.jit"), aligned(64)));
+
+static int wiiu_cg_active = 0;
+static int wiiu_cg_depth  = 0;
+
+unsigned int wiiu_jit_emits       = 0;
+unsigned int wiiu_jit_invalidates = 0;
+unsigned int wiiu_wx_switches     = 0;
+
+void wiiu_codegen_write(void)
+{
+	if (wiiu_cg_active && wiiu_cg_depth++ == 0) {
+		wiiu_wx_switches++;
+		OSSwitchSecCodeGenMode(CODEGEN_RW_);
+	}
+}
+void wiiu_codegen_exec(void)
+{
+	if (wiiu_cg_active && --wiiu_cg_depth == 0) {
+		wiiu_wx_switches++;
+		OSSwitchSecCodeGenMode(CODEGEN_R_X);
+	}
+}
+s8 *wiiu_lightrec_code_buffer(void) { return code_buffer; }
+s8 *wiiu_lightrec_static_buffer(void) { return code_buffer_array; }
+#endif
 static struct lightrec_state *lightrec_state;
 
 static char *name = "sd:/WiiStation/WiiStation.elf";
 
-/* Unused for now */
-u32 event_cycles[PSXINT_COUNT];
-u32 next_interupt;
+extern u32 event_cycles[PSXINT_COUNT];
+extern u32 next_interupt;
 
 static bool use_lightrec_interpreter = false;
 static bool use_pcsx_interpreter = false;
+
+void wiiu_lightrec_set_interp(int on) { use_lightrec_interpreter = !!on; }
+int  wiiu_lightrec_get_interp(void)    { return use_lightrec_interpreter; }
 static bool block_stepping;
 
 enum my_cp2_opcodes {
@@ -131,9 +178,15 @@ static void lightrec_tansition_from_pcsx(struct lightrec_state *state)
 {
 	s32 cycles_left = next_interupt - psxRegs.cycle;
 
-	if (block_stepping || cycles_left <= 0 || has_interrupt())
+	if (block_stepping || cycles_left <= 0 || has_interrupt()) {
+#ifdef __WIIU__
+		extern unsigned int wiiu_exit_cause[2];
+		wiiu_exit_cause[cycles_left <= 0 ? 0 : 1]++;
+#endif
 		lightrec_set_exit_flags(state, LIGHTREC_EXIT_CHECK_INTERRUPT);
-	else {
+	} else {
+		if (cycles_left > 0x3fffff)
+			cycles_left = 0x3fffff;
 		lightrec_set_target_cycle_count(state, cycles_left * 1024);
 	}
 }
@@ -237,7 +290,45 @@ static struct lightrec_mem_map_ops cache_ctrl_ops = {
 	.lw = cache_ctrl_read_word,
 };
 
-static struct lightrec_mem_map lightrec_map[] = {
+static void openbus_write(struct lightrec_state *state, u32 op,
+			  void *host, u32 addr, u32 data)
+{
+	(void)state; (void)op; (void)host; (void)addr; (void)data;
+}
+
+static u8 openbus_read_byte(struct lightrec_state *state, u32 op,
+			    void *host, u32 addr)
+{
+	(void)state; (void)op; (void)host; (void)addr;
+	return 0xff;
+}
+
+static u16 openbus_read_half(struct lightrec_state *state, u32 op,
+			     void *host, u32 addr)
+{
+	(void)state; (void)op; (void)host; (void)addr;
+	return 0xffff;
+}
+
+static u32 openbus_read_word(struct lightrec_state *state, u32 op,
+			     void *host, u32 addr)
+{
+	(void)state; (void)op; (void)host; (void)addr;
+	return 0xffffffff;
+}
+
+static struct lightrec_mem_map_ops openbus_ops = {
+	.sb = openbus_write,
+	.sh = openbus_write,
+	.sw = openbus_write,
+	.lb = openbus_read_byte,
+	.lh = openbus_read_half,
+	.lw = openbus_read_word,
+};
+
+#define WIIU_MAP_OPENBUS 12
+
+static struct lightrec_mem_map lightrec_map[WIIU_MAP_OPENBUS + 1] = {
 	[PSX_MAP_KERNEL_USER_RAM] = {
 		/* Kernel and user memory */
 		.pc = 0x00000000,
@@ -299,6 +390,12 @@ static struct lightrec_mem_map lightrec_map[] = {
 	[PSX_MAP_CODE_BUFFER] = {
 		.length = BUF_SIZE, //sizeof(code_buffer),
 	},
+
+	[WIIU_MAP_OPENBUS] = {
+		.pc = 0x00800000,
+		.length = 0x80000000 - 0x00800000,
+		.ops = &openbus_ops,
+	},
 };
 
 static void lightrec_enable_ram(struct lightrec_state *state, bool enable)
@@ -308,9 +405,15 @@ static void lightrec_enable_ram(struct lightrec_state *state, bool enable)
 	else
 		memcpy(cache_buf, psxM, sizeof(cache_buf));
 }
-
 static bool lightrec_can_hw_direct(u32 kaddr, bool is_write, u8 size)
 {
+#ifdef __WIIU__
+	{
+		extern int wiiu_nodirect;
+		if (wiiu_nodirect && kaddr >= 0x1f801040 && kaddr <= 0x1f801074)
+			return false;
+	}
+#endif
 	if (is_write && size != 32) {
 		// force32 so must go through handlers
 		if (0x1f801000 <= kaddr && kaddr < 0x1f801024)
@@ -362,6 +465,7 @@ static bool lightrec_can_hw_direct(u32 kaddr, bool is_write, u8 size)
 	default:
 		switch (kaddr) {
 		case 0x1f801040:
+		case 0x1f801044:
 		case 0x1f801050:
 		case 0x1f801100:
 		case 0x1f801104:
@@ -415,41 +519,164 @@ static const struct lightrec_ops lightrec_ops = {
 	.code_inv = lightrec_code_inv,
 };
 
+#if defined(__WIIU__)
+u32 wiiu_lr_vabase;
+extern u32 hSyncCount;
+uintptr_t wiiu_addr_gpuIdleAfter = (uintptr_t)&psxRegs.gpuIdleAfter;
+uintptr_t wiiu_addr_psxCycle     = (uintptr_t)&psxRegs.cycle;
+uintptr_t wiiu_addr_hSyncCount   = (uintptr_t)&hSyncCount;
+
+int wiiu_lr_vm_setup(void)
+{
+	static const u32 SPAN = 0x20000000;
+	static void *ram, *ppt, *scr, *bios;
+	struct { u32 gofs; void **buf; u32 size; } pieces[] = {
+		{ 0x00000000, &ram,  0x200000 },
+		{ 0x00200000, &ram,  0x200000 },
+		{ 0x00400000, &ram,  0x200000 },
+		{ 0x00600000, &ram,  0x200000 },
+		{ 0x1f000000, &ppt,  OS_PAGE_SIZE },
+		{ 0x1fa00000, &ppt,  OS_PAGE_SIZE },
+		{ 0x1f800000, &scr,  OS_PAGE_SIZE },
+		{ 0x1fc00000, &bios, 0x80000 },
+	};
+	u32 base;
+	unsigned i, nmapped = 0;
+	if (wiiu_lr_vabase) return 0;
+	ram  = memalign(OS_PAGE_SIZE, 0x200000);
+	ppt  = memalign(OS_PAGE_SIZE, OS_PAGE_SIZE);
+	scr  = memalign(OS_PAGE_SIZE, OS_PAGE_SIZE);
+	bios = memalign(OS_PAGE_SIZE, 0x80000);
+	base = OSAllocVirtAddr(0, SPAN, 0);
+	SysPrintf("[WiiStation] lrmap: va base=%08x ram=%p(%08x) bios=%p\n",
+		  base, ram, ram ? OSEffectiveToPhysical((u32)ram) : 0, bios);
+	if (!ram || !ppt || !scr || !bios || !base)
+		goto fail;
+
+	for (i = 0; i < sizeof(pieces)/sizeof(pieces[0]); i++) {
+		u32 phys = OSEffectiveToPhysical((u32)*pieces[i].buf);
+		if (!OSMapMemory(base + pieces[i].gofs, phys, pieces[i].size,
+				 OS_MAP_MEMORY_READ_WRITE)) {
+			SysPrintf("[WiiStation] lrmap: OSMapMemory +%08x phys %08x sz %x failed\n",
+				  pieces[i].gofs, phys, pieces[i].size);
+			goto fail;
+		}
+		nmapped = i + 1;
+	}
+
+	*(volatile u32 *)(base + 4) = 0xA2F1A2F1;
+	if (*(volatile u32 *)(base + 0x200000 + 4) != 0xA2F1A2F1 ||
+	    *(volatile u32 *)((u8 *)ram + 4) != 0xA2F1A2F1)
+		goto fail_alias;
+	*(volatile u32 *)(base + 0x600000 + 8) = 0x5B3C5B3C;
+	if (*(volatile u32 *)(base + 8) != 0x5B3C5B3C)
+		goto fail_alias;
+
+	memcpy(ram, psxM, 0x200000);
+	memcpy(ppt, psxP ? psxP : &psxM[0x200000], 0x10000);
+	memcpy(scr, psxH ? psxH : &psxM[0x210000], 0x10000);
+	memcpy(bios, psxR, 0x80000);
+	psxM = (s8 *)ram;
+	psxP = (s8 *)ppt;
+	psxH = (s8 *)scr;
+	psxR = (s8 *)bios;
+
+	wiiu_lr_vabase = base;
+	SysPrintf("[WiiStation] lrmap: guest VA window at %08x (flat map on)\n", base);
+	return 0;
+
+fail_alias:
+	SysPrintf("[WiiStation] lrmap: mirror alias probe failed (not a phys alias)\n");
+fail:
+	for (i = 0; i < nmapped; i++)
+		OSUnmapMemory(base + pieces[i].gofs, pieces[i].size);
+	if (base)
+		OSFreeVirtAddr(base, SPAN);
+	free(ram); free(ppt); free(scr); free(bios);
+	ram = ppt = scr = bios = NULL;
+	return -1;
+}
+#endif
+
 static int lightrec_plugin_init(void)
 {
-#if 0
-	lightrec_map[PSX_MAP_KERNEL_USER_RAM].address = psxM;
-	lightrec_map[PSX_MAP_BIOS].address = psxR;
-	lightrec_map[PSX_MAP_SCRATCH_PAD].address = psxH;
-	lightrec_map[PSX_MAP_HW_REGISTERS].address = psxH + 0x1000;
-	lightrec_map[PSX_MAP_PARALLEL_PORT].address = psxP;
-	lightrec_map[PSX_MAP_CODE_BUFFER].address = code_buffer;
-	/*
-	lightrec_map[PSX_MAP_MIRROR1].address = psxM + 0x200000;
-	lightrec_map[PSX_MAP_MIRROR2].address = psxM + 0x400000;
-	lightrec_map[PSX_MAP_MIRROR3].address = psxM + 0x600000;
-	*/
-#else
-	lightrec_map[PSX_MAP_KERNEL_USER_RAM].address = (void *)0x0;
-	lightrec_map[PSX_MAP_MIRROR1].address = (void *)0x200000;
-	lightrec_map[PSX_MAP_MIRROR2].address = (void *)0x400000;
-	lightrec_map[PSX_MAP_MIRROR3].address = (void *)0x600000;
+	SysPrintf("[WiiStation] lightrec_plugin_init\n");
 
-	lightrec_map[PSX_MAP_BIOS].address = (void *)0x1fc00000;
-	lightrec_map[PSX_MAP_SCRATCH_PAD].address = (void *)0x1f800000;
-	lightrec_map[PSX_MAP_HW_REGISTERS].address = (void *)0x1f801000;
-	lightrec_map[PSX_MAP_PARALLEL_PORT].address = psxP;
-	lightrec_map[PSX_MAP_CODE_BUFFER].address = code_buffer; // RECMEM2_LO;
+#if defined(__WIIU__)
+	{
+		void *cg = NULL;
+		u32 cg_size = 0;
+		OSGetCodegenVirtAddrRange(&cg, &cg_size);
+		u32 cur_core = OSGetCoreId();
+		u32 cg_core  = OSGetCodegenCore();
+		int cemu_no_wx = (cg_core == 0);
+		BOOL can_wx;
+		if (cemu_no_wx) {
+			can_wx = TRUE;
+		} else {
+			can_wx = OSSwitchSecCodeGenMode(CODEGEN_RW_);
+			if (can_wx)
+				OSSwitchSecCodeGenMode(CODEGEN_R_X);
+		}
+		SysPrintf("[WiiStation] codegen: va=%p sz=%uMiB core=%u cur=%u wx=%d cemu_no_wx=%d\n",
+			  cg, cg_size >> 20, cg_core, cur_core, (int)!!can_wx, cemu_no_wx);
+		if (cg && cg_size >= BUF_SIZE && can_wx) {
+			code_buffer = cg;
+			wiiu_cg_active = !cemu_no_wx;
+			SysPrintf("[WiiStation] lightrec: code buffer %p (codegen, %u MiB)\n",
+				  code_buffer, cg_size >> 20);
+		} else if (cg && cg_size >= BUF_SIZE) {
+			SysPrintf("[WiiStation] lightrec: codegen unusable (wx=%d) — dynarec disabled\n",
+				  (int)can_wx);
+			return -1;
+		} else {
+			code_buffer = code_buffer_array;
+			wiiu_cg_active = 0;
+			SysPrintf("[WiiStation] lightrec: code buffer %p (.text.jit fallback)\n",
+				  code_buffer);
+		}
+	}
+#else
+	code_buffer = (s8 *) LIGHTREC_BUF_LO;
 #endif
+#if defined(__WIIU__)
+	if (wiiu_lr_vabase) {
+		u32 b = wiiu_lr_vabase;
+		lightrec_map[PSX_MAP_KERNEL_USER_RAM].address = (void *)(b + 0x00000000);
+		lightrec_map[PSX_MAP_MIRROR1].address       = (void *)(b + 0x00200000);
+		lightrec_map[PSX_MAP_MIRROR2].address       = (void *)(b + 0x00400000);
+		lightrec_map[PSX_MAP_MIRROR3].address       = (void *)(b + 0x00600000);
+		lightrec_map[PSX_MAP_PARALLEL_PORT].address = (void *)(b + 0x1f000000);
+		lightrec_map[PSX_MAP_PPORT_MIRROR].address  = (void *)(b + 0x1fa00000);
+		lightrec_map[PSX_MAP_SCRATCH_PAD].address   = (void *)(b + 0x1f800000);
+		lightrec_map[PSX_MAP_HW_REGISTERS].address  = (void *)(b + 0x1f801000);
+		lightrec_map[PSX_MAP_BIOS].address          = (void *)(b + 0x1fc00000);
+	} else
+#endif
+	{
+		lightrec_map[PSX_MAP_KERNEL_USER_RAM].address = psxM;
+		lightrec_map[PSX_MAP_BIOS].address = psxR;
+		lightrec_map[PSX_MAP_SCRATCH_PAD].address = psxH;
+		lightrec_map[PSX_MAP_HW_REGISTERS].address = psxH + 0x1000;
+		lightrec_map[PSX_MAP_PARALLEL_PORT].address = psxP;
+	}
+	lightrec_map[PSX_MAP_CODE_BUFFER].address = code_buffer;
 
 	lightrec_state = lightrec_init(name,
 			lightrec_map, ARRAY_SIZE(lightrec_map),
 			&lightrec_ops);
+	if (!lightrec_state) {
+		SysPrintf("[WiiStation] lightrec_plugin_init: lightrec_init failed\n");
+		return -1;
+	}
 
 	lightrec_set_unsafe_opt_flags(lightrec_state, Config.hacks.lightrec_hacks);
 
+#if !defined(__WIIU__)
 	signal(SIGPIPE, exit);
+#endif
 
+	SysPrintf("[WiiStation] lightrec_plugin_init: done\n");
 	return 0;
 }
 
@@ -493,7 +720,7 @@ static irq_func * const irq_funcs[] = {
 	[PSXINT_SPU_UPDATE] = spuUpdate,
 	[PSXINT_SPU_IRQ] = spuDelayedIrq,
 	[PSXINT_RCNT] = psxRcntUpdate,
-	[PSXINT_LIGHTGUN] = lightgunInterrupt,
+	[PSXINT_LIGHTGUN] = irqNoOp,
 };
 
 /* local dupe of psxBranchTest, using event_cycles */
@@ -502,67 +729,308 @@ void irq_test(psxCP0Regs *cp0)
 	u32 cycle = psxRegs.cycle;
 	u32 irq, irq_bits;
 
+#ifdef __WIIU__
+	{ extern unsigned long long wiiu_disp_us; OSTime _d0 = wiiu_tb_now();
+	  extern volatile int wiiu_gamecode_seen;
+	  if (!wiiu_gamecode_seen && psxRegs.pc >= 0x80010000 &&
+	      psxRegs.pc < 0x80800000)
+		  wiiu_gamecode_seen = 1;
+#endif
 	for (irq = 0, irq_bits = psxRegs.interrupt; irq_bits != 0; irq++, irq_bits >>= 1) {
 		if (!(irq_bits & 1))
 			continue;
 		if ((s32)(cycle - event_cycles[irq]) >= 0) {
 			// note: irq_funcs() also modify psxRegs.interrupt
 			psxRegs.interrupt &= ~(1u << irq);
+#ifdef __WIIU__
+			{ extern unsigned int wiiu_irq_fire[24]; wiiu_irq_fire[irq]++;
+			  extern unsigned long long wiiu_irq_us_ev[24];
+			  extern ws_phset wiiu_ph;
+			  static const signed char phmap[24] = {
+				[0 ... 23] = WS_PH_IRQ,
+				[0]=WS_PH_IO,   [1]=WS_PH_CD,  [2]=WS_PH_CD,
+				[3]=WS_PH_DMA,  [12]=WS_PH_CD, [14]=WS_PH_SPU,
+			  };
+			  int _ph = phmap[irq];
+			  int _pv = wiiu_ph.cur;
+			  OSTime _e0 = wiiu_tb_now();
+			  ws_ph_switch(&wiiu_ph, _ph, (unsigned long long)_e0);
+			  irq_funcs[irq]();
+			  wiiu_irq_us_ev[irq] += wiiu_tb_us(wiiu_tb_now() - _e0);
+			  ws_ph_switch(&wiiu_ph, _pv,
+				       (unsigned long long)wiiu_tb_now());
+			}
+#else
 			irq_funcs[irq]();
+#endif
 		}
 	}
+#ifdef __WIIU__
+	  wiiu_disp_us += wiiu_tb_us(wiiu_tb_now() - _d0); }
+#endif
+#ifdef __WIIU__
+	{
+		extern unsigned int wiiu_irq_fire[24];
+		extern int wiiu_frame_count(void);
+		extern void wiiu_cdr_dump(const char *tag);
+		static u32 last_cdr, last_cdread, last_sio, last_frm;
+		static int cdr_ev_stall, dumps_this_freeze;
+		static unsigned int frm_still;
+		if (wiiu_irq_fire[PSXINT_SIO] != last_sio) {
+			u32 frm = wiiu_frame_count();
+			if (frm != last_frm) {
+				last_frm = frm;
+				frm_still = 0;
+				dumps_this_freeze = 0;
+			} else {
+				frm_still++;
+			}
+			if (wiiu_irq_fire[PSXINT_CDR] == last_cdr &&
+			    wiiu_irq_fire[PSXINT_CDREAD] == last_cdread &&
+			    wiiu_irq_fire[PSXINT_CDREAD] > 400 &&
+			    frm_still >= 600) {
+				if (++cdr_ev_stall == 5 ||
+				    ((cdr_ev_stall % 4000) == 0 &&
+				     dumps_this_freeze < 3)) {
+					dumps_this_freeze++;
+					wiiu_cdr_dump("irq-ev-stall");
+				}
+			} else {
+				cdr_ev_stall = 0;
+			}
+		}
+		last_cdr = wiiu_irq_fire[PSXINT_CDR];
+		last_cdread = wiiu_irq_fire[PSXINT_CDREAD];
+		last_sio = wiiu_irq_fire[PSXINT_SIO];
+	}
+#endif
 
 	cp0->n.Cause &= ~0x400;
 	if (psxHu32(0x1070) & psxHu32(0x1074))
 		cp0->n.Cause |= 0x400;
 	if (((cp0->n.Cause | 1) & cp0->n.SR & 0x401) == 0x401) {
+#ifdef __WIIU__
+		extern int wiiu_mcd_trace;
+		extern unsigned int sio_mcdst(void);
+		extern unsigned long long wiiu_exc_us; extern unsigned int wiiu_exc_n;
+		OSTime _e0 = wiiu_tb_now();
+		static int irqn;
+		u32 st = psxHu32(0x1070);
+		if (wiiu_mcd_trace && irqn < 96 && (sio_mcdst() || (st & 0x80))) {
+			irqn++;
+			SysPrintf("[cpuirq] irq pc=%08x istat=%04x imask=%04x sr=%08x mcdst=%d\n",
+				psxRegs.pc, st, psxHu32(0x1074), cp0->n.SR, sio_mcdst());
+		}
+#endif
 		psxException(0, 0, cp0);
 		//pending_exception = 1;
+#ifdef __WIIU__
+		wiiu_exc_us += wiiu_tb_us(wiiu_tb_now() - _e0); wiiu_exc_n++;
+#endif
 	}
+
+#ifdef __WIIU__
+	{
+		extern volatile int wiiu_state_request;
+		extern void wiiu_state_poll(void);
+		if (wiiu_state_request)
+			wiiu_state_poll();
+	}
+	{
+		extern void wiiu_emu_tick(void);
+		extern unsigned long long wiiu_tick_us;
+		OSTime _t0 = wiiu_tb_now();
+		wiiu_emu_tick();
+		wiiu_tick_us += wiiu_tb_us(wiiu_tb_now() - _t0);
+	}
+#endif
 }
 
+#ifdef __WIIU__
+u32 wiiu_pc_ring[64];
+int wiiu_pc_ring_i;
+int wiiu_pc_ring_frozen;
+static u32 wiiu_last_cycle;
+static int wiiu_rewind_logged;
+#endif
 void gen_interupt(psxCP0Regs *cp0)
 {
 	//printf("%08x, %u->%u (%d)\r\n", psxRegs.pc, psxRegs.cycle,
 	//	next_interupt, next_interupt - psxRegs.cycle);
+#ifdef __WIIU__
+	if (!wiiu_rewind_logged && psxRegs.cycle < wiiu_last_cycle &&
+	    wiiu_last_cycle - psxRegs.cycle > 0x1000000) {
+		wiiu_rewind_logged = 1;
+		SysPrintf("[lr] REWIND pc=%08x cyc %u -> %u nextint=%u\n",
+			  psxRegs.pc, wiiu_last_cycle, psxRegs.cycle, next_interupt);
+		for (int i = 0; i < PSXINT_COUNT; i++)
+			if (psxRegs.interrupt & (1u << i))
+				SysPrintf("[lr]   ev[%d] cyc=%u (diff %d)\n", i,
+					  event_cycles[i],
+					  (int)(event_cycles[i] - psxRegs.cycle));
+	}
+	wiiu_last_cycle = psxRegs.cycle;
+	if (!wiiu_pc_ring_frozen) {
+		wiiu_pc_ring[wiiu_pc_ring_i] = psxRegs.pc;
+		wiiu_pc_ring_i = (wiiu_pc_ring_i + 1) & 63;
+		if ((psxRegs.pc & 0x1fffff) == 0x53d28)
+			wiiu_pc_ring_frozen = 1;
+	}
+#endif
 	irq_test(cp0);
 	schedule_timeslice();
 }
 
+#ifdef __WIIU__
+unsigned int wiiu_exec_slices;
+unsigned int wiiu_blk_slices;
+static u32 wiiu_lr_gen, wiiu_lr_exec_n;
+unsigned int wiiu_lrexit[8];
+unsigned long long wiiu_irq_us_ev[24];
+unsigned int wiiu_exit_cause[2];
+unsigned long long wiiu_cyc_req;
+#endif
 static void lightrec_plugin_execute_internal(bool block_only)
 {
 	struct lightrec_registers *regs;
 	u32 flags, cycles_pcsx;
 
 	regs = lightrec_get_registers(lightrec_state);
+#if defined(__WIIU__)
+	{ extern volatile unsigned int wiiu_fg_reacq_n;
+	  static unsigned int ls_last;
+	  if (ls_last != wiiu_fg_reacq_n) { ls_last = wiiu_fg_reacq_n;
+		  extern void wiiu_log_write_safe(const char *);
+		  wiiu_log_write_safe("[ls] dispatch resumed\n"); } }
+	OSTime _irqt0 = wiiu_tb_now();
+	{ extern ws_phset wiiu_ph;
+	  ws_ph_switch(&wiiu_ph, WS_PH_IRQ, _irqt0); }
+#endif
 	gen_interupt((psxCP0Regs *)regs->cp0);
+#if defined(__WIIU__)
+	{ extern unsigned long long wiiu_irq_us;
+	  wiiu_irq_us += wiiu_tb_us(wiiu_tb_now() - _irqt0); }
+	{ extern ws_phset wiiu_ph;
+	  ws_ph_switch(&wiiu_ph, WS_PH_CPU, wiiu_tb_now()); }
+	{ extern volatile unsigned int wiiu_fg_reacq_n;
+	  static unsigned int gi_last;
+	  if (gi_last != wiiu_fg_reacq_n) { gi_last = wiiu_fg_reacq_n;
+		  extern void wiiu_log_write_safe(const char *);
+		  wiiu_log_write_safe("[g<] post-interupt\n"); } }
+#endif
 	cycles_pcsx = next_interupt - psxRegs.cycle;
+#if defined(__WIIU__)
+	if (unlikely((s32)cycles_pcsx <= 0)) {
+		extern volatile unsigned int wiiu_probe_epoch;
+		static unsigned int pin_n, pin_ep = ~0u;
+		if (pin_ep != wiiu_probe_epoch) { pin_ep = wiiu_probe_epoch; pin_n = 0; }
+		if (++pin_n < 40 || (pin_n % 4000) == 0) {
+			u32 ir = psxRegs.interrupt;
+			SysPrintf("[pin] #%u pc=%08x cyc=%u nextint=%u armed=%08x\n",
+				  pin_n, psxRegs.pc, psxRegs.cycle,
+				  next_interupt, ir);
+			for (int i = 0; i < PSXINT_COUNT; i++)
+				if (ir & (1u << i))
+					SysPrintf("[pin]  ev%d abs=%u dif=%d\n", i,
+						  event_cycles[i],
+						  (int)(event_cycles[i] - psxRegs.cycle));
+		}
+		cycles_pcsx = 16;
+	} else if (unlikely(cycles_pcsx <= 512)) {
+		static unsigned int small_n;
+		if (++small_n < 40 || (small_n % 20000) == 0) {
+			u32 ir = psxRegs.interrupt;
+			int best = -1; s32 bd = 0x7fffffff;
+			for (int i = 0; i < PSXINT_COUNT; i++) {
+				if (!(ir & (1u << i))) continue;
+				s32 d = (s32)(event_cycles[i] - psxRegs.cycle);
+				if (d > 0 && d < bd) { bd = d; best = i; }
+			}
+			SysPrintf("[sm] #%u pc=%08x cyc=%u slice=%u min_ev=%d dif=%d armed=%08x\n",
+				  small_n, psxRegs.pc, psxRegs.cycle, cycles_pcsx,
+				  best, bd, ir);
+		}
+	}
+#else
 	assert((s32)cycles_pcsx > 0);
+#endif
 
 	// step during early boot so that 0x80030000 fastboot hack works
 	block_stepping = block_only;
 	if (block_only)
 		cycles_pcsx = 0;
 
+	if (cycles_pcsx > 0x100000)
+		cycles_pcsx = 0x100000;
+#if defined(__WIIU__)
+	{
+		extern unsigned int wiiu_maxslice;
+		if (wiiu_maxslice && cycles_pcsx > wiiu_maxslice)
+			cycles_pcsx = wiiu_maxslice;
+	}
+#endif
 	u32 cycles_lightrec = cycles_pcsx * 1024;
+#if defined(__WIIU__)
+	OSTime _cput0 = wiiu_tb_now();
+	wiiu_exec_slices++;
+	wiiu_cyc_req += cycles_pcsx;
+	if (block_only) { extern unsigned int wiiu_blk_slices; wiiu_blk_slices++; }
+#endif
+#if defined(__WIIU__)
+	{ extern volatile unsigned int wiiu_fg_reacq_n;
+	  static unsigned int ex_last;
+	  if (ex_last != wiiu_fg_reacq_n) { ex_last = wiiu_fg_reacq_n;
+		  extern void wiiu_log_write_safe(const char *);
+		  wiiu_log_write_safe("[e>] jit enter\n"); } }
+#endif
 	if (unlikely(use_lightrec_interpreter)) {
 			psxRegs.pc = lightrec_run_interpreter(lightrec_state,
 							      psxRegs.pc,
 							      cycles_lightrec);
 	} else {
+#if defined(__WIIU__)
+#endif
 		psxRegs.pc = lightrec_execute(lightrec_state,
 					      psxRegs.pc, cycles_lightrec);
+#if defined(__WIIU__)
+#endif
 	}
+#if defined(__WIIU__)
+	{ extern volatile unsigned int wiiu_fg_reacq_n;
+	  static unsigned int ex2_last;
+	  if (ex2_last != wiiu_fg_reacq_n) { ex2_last = wiiu_fg_reacq_n;
+		  extern void wiiu_log_write_safe(const char *);
+		  wiiu_log_write_safe("[e<] jit exit\n"); } }
+#endif
+#if defined(__WIIU__)
+	{ extern unsigned long long wiiu_cpu_us;
+	  wiiu_cpu_us += wiiu_tb_us(wiiu_tb_now() - _cput0); }
+	{ u32 n = ++wiiu_lr_exec_n;
+	  if (n <= 4 || (n % 2000000) == 0) {
+		char b[96];
+		snprintf(b, sizeof(b), "[le] g%u n%u pc=%08x blk=%d\n",
+			 wiiu_lr_gen, n, psxRegs.pc, (int)block_only);
+		wiiu_log_write_safe(b); } }
+#endif
 
 	lightrec_tansition_to_pcsx(lightrec_state);
 
 		flags = lightrec_exit_flags(lightrec_state);
+
+#if defined(__WIIU__)
+	{ extern unsigned int wiiu_lrexit[8];
+	  if (!flags) wiiu_lrexit[0]++;
+	  for (int _b = 0; _b < 6; _b++) if (flags & (1u << _b)) wiiu_lrexit[_b + 1]++;
+	}
+#endif
 
 	if (flags & LIGHTREC_EXIT_SEGFAULT) {
 		#ifdef SHOW_DEBUG
 		fprintf(stderr, "Exiting at cycle 0x%08x\n",
 				psxRegs.cycle);
 		#endif // SHOW_DEBUG
+		SysPrintf("[WiiStation] lightrec: segfault, pc=%08x cycle=%u\n",
+			  psxRegs.pc, psxRegs.cycle);
 		exit(1);
 	}
 
@@ -578,8 +1046,27 @@ static void lightrec_plugin_execute_internal(bool block_only)
 			psxHLEt[hlec]();
 			lightrec_plugin_sync_regs_from_pcsx(0);
 		}
-		else
+		else {
+#if defined(__WIIU__)
+			{ static int ri_n;
+			  if (++ri_n <= 30 || (ri_n & 0xfffff) == 0)
+				SysPrintf("[ri] pc=%08x op=%08x epc_will=%08x cyc=%u\n",
+					  psxRegs.pc, op, psxRegs.pc, psxRegs.cycle);
+			  if (ri_n == 1) {
+				u32 base = psxRegs.pc & 0x1fffff, i;
+				SysPrintf("[ri] ra=%08x sp=%08x sr=%08x cause=%08x epc=%08x\n",
+					  regs->gpr[31], regs->gpr[29],
+					  regs->cp0[12], regs->cp0[13], regs->cp0[14]);
+				for (i = 0x60; i < 0xe0; i += 4)
+					SysPrintf("[rim] %06x: %08x\n", i, psxMu32(i));
+				base &= ~0xfu;
+				for (i = 0; i < 0x40; i += 4)
+					SysPrintf("[rim] %06x: %08x\n",
+						  base + i, psxMu32(base + i));
+			  } }
+#endif
 			psxException(R3000E_RI << 2, 0, (psxCP0Regs *)regs->cp0);
+		}
 	}
 
 	if ((regs->cp0[13] & regs->cp0[12] & 0x300) && (regs->cp0[12] & 0x1)) {
@@ -593,19 +1080,79 @@ static void lightrec_plugin_execute(void)
 {
 	extern int stop;
 
+#if defined(__WIIU__)
+	wiiu_log_write_safe("[le0] lr Execute enter\n");
+#endif
 	lightrec_set_unsafe_opt_flags(lightrec_state, Config.hacks.lightrec_hacks);
 
 	while (!stop)
 		lightrec_plugin_execute_internal(false);
+#if defined(__WIIU__)
+	wiiu_log_write_safe("[le9] lr Execute ret\n");
+#endif
 }
 
 static void lightrec_plugin_execute_block(enum blockExecCaller caller)
 {
+#if defined(__WIIU__)
+	static int blk_mark;
+	if (!blk_mark) { blk_mark = 1;
+		wiiu_log_write_safe("[lb0] blk exec\n"); }
+#endif
 	lightrec_plugin_execute_internal(true);
+}
+
+unsigned int wiiu_inv_store_n; static unsigned int inv_dma_n, inv_dma_kb;
+#define JH 32
+static struct { u32 key, n; } jh_emit[JH], jh_dma[JH];
+static void jh_add(typeof(jh_emit) *h, u32 key, u32 add)
+{
+	int lo = 0;
+	for (int i = 0; i < JH; i++) {
+		if ((*h)[i].key == key && (*h)[i].n) { (*h)[i].n += add; return; }
+		if ((*h)[i].n < (*h)[lo].n) lo = i;
+	}
+	(*h)[lo].key = key; (*h)[lo].n = add;
+}
+static void jh_top(char *b, size_t bs, typeof(jh_emit) *h, int k)
+{
+	size_t o = 0; b[0] = 0;
+	for (int t = 0; t < k; t++) {
+		int best = -1;
+		for (int i = 0; i < JH; i++)
+			if ((*h)[i].n && (best < 0 || (*h)[i].n > (*h)[best].n)) best = i;
+		if (best < 0) break;
+		o += snprintf(b + o, bs - o, " %08x:%u", (*h)[best].key, (*h)[best].n);
+		(*h)[best].n = 0;
+		if (o >= bs) break;
+	}
+}
+static void jh_report(void)
+{
+	extern unsigned int frame_counter;
+	static unsigned int last_fc, emits;
+	if (frame_counter - last_fc < 600) return;
+	last_fc = frame_counter;
+	char a[200], b[200];
+	jh_top(a, sizeof a, &jh_emit, 8);
+	jh_top(b, sizeof b, &jh_dma, 6);
+	SysPrintf("[jitsrc] fc=%u inv_store=%u inv_dma=%u/%ukB top-emit:%s | dma-dst:%s\n",
+		  frame_counter, wiiu_inv_store_n, inv_dma_n, inv_dma_kb, a, b);
+	memset(jh_emit, 0, sizeof jh_emit); memset(jh_dma, 0, sizeof jh_dma);
+	wiiu_inv_store_n = inv_dma_n = inv_dma_kb = 0;
+}
+void wiiu_jit_note_emit(u32 pc, u32 nops)
+{
+	(void)nops;
+	jh_add(&jh_emit, pc, 1);
+	jh_report();
 }
 
 static void lightrec_plugin_clear(u32 addr, u32 size)
 {
+	inv_dma_n++; inv_dma_kb += (size * 4) >> 10;
+	jh_add(&jh_dma, addr & ~0xfffu, 1);
+	jh_report();
 	if ((addr == 0 && size == UINT32_MAX)
 	    || (Config.hacks.lightrec_hacks & LIGHTREC_OPT_INV_DMA_ONLY))
 		lightrec_invalidate_all(lightrec_state);
@@ -661,10 +1208,17 @@ static void lightrec_plugin_reset(void)
 {
 	struct lightrec_registers *regs;
 
+#if defined(__WIIU__)
+	wiiu_lr_gen++; wiiu_lr_exec_n = 0;
+	wiiu_log_write_safe("[lr0] reset enter\n");
+#endif
 	regs = lightrec_get_registers(lightrec_state);
 
 	/* Invalidate all blocks */
 	lightrec_invalidate_all(lightrec_state);
+#if defined(__WIIU__)
+	wiiu_log_write_safe("[lr1] invalidate done\n");
+#endif
 
 	/* Reset registers */
 	memset(regs, 0, sizeof(*regs));
@@ -673,6 +1227,9 @@ static void lightrec_plugin_reset(void)
 	regs->cp0[15] = 0x00000002; // PRevID = Revision ID, same as R3000A
 
 	lightrec_set_unsafe_opt_flags(lightrec_state, Config.hacks.lightrec_hacks);
+#if defined(__WIIU__)
+	wiiu_log_write_safe("[lr2] reset done\n");
+#endif
 }
 
 static void lightrec_plugin_sync_regs_from_pcsx(bool need_cp2)
@@ -697,6 +1254,68 @@ static void lightrec_plugin_sync_regs_to_pcsx(bool need_cp2)
 		memcpy(&psxRegs.CP2, regs->cp2d, sizeof(regs->cp2d) + sizeof(regs->cp2c));
 }
 
+#if defined(__WIIU__)
+const u32 *wiiu_lightrec_gprs(void)
+{
+	return lightrec_get_registers(lightrec_state)->gpr;
+}
+
+u32 wiiu_lightrec_card_bioscall(u32 pc)
+{
+	extern int wiiu_cardhle;
+	extern int wiiu_card_bioscall(void);
+	struct lightrec_registers *regs = lightrec_get_registers(lightrec_state);
+	u32 vec = pc & 0x1fffff;
+
+	if (vec == 0xa0 || vec == 0xb0) {
+		static u32 last_fn = 0xffffffff;
+		static int vfn_n;
+		u32 fn = regs->gpr[9] & 0xff;
+		if (fn != last_fn || (++vfn_n & 0x3fff) == 0) {
+			SysPrintf("[bvec] vec=%x fn=%02x ra=%08x t1=%08x n=%d\n",
+				  vec, fn, regs->gpr[31], regs->gpr[9], vfn_n);
+			last_fn = fn;
+		}
+		if (vec == 0xb0 && (fn == 0x3f || fn == 0x3e) && regs->gpr[4]) {
+			static int put_n;
+			if (++put_n <= 20 || (put_n & 0x3ff) == 0) {
+				char s[73]; int i;
+				u32 p = regs->gpr[4];
+				for (i = 0; i < 72; i++) {
+					char c = (char)psxMu8(p + i);
+					if (!c) break;
+					s[i] = (c >= 32 && c < 127) ? c : '.';
+				}
+				s[i] = 0;
+				SysPrintf("[bputs] fn=%02x a0=%08x '%s'\n",
+					  fn, regs->gpr[4], s);
+			}
+		}
+	}
+
+	if (!wiiu_cardhle || Config.HLE != BIOS_USER_DEFINED)
+		return 0;
+	if (vec != 0xa0 && vec != 0xb0)
+		return 0;
+
+	memcpy(&psxRegs.GPR, regs->gpr, sizeof(regs->gpr));
+	psxRegs.pc = vec;
+	if (!wiiu_card_bioscall())
+		return 0;
+	pc = psxRegs.pc;
+	memcpy(regs->gpr, &psxRegs.GPR, sizeof(regs->gpr));
+	{
+		static int dbg_n;
+		if (dbg_n < 16) {
+			dbg_n++;
+			SysPrintf("[cardhle-jit] intercepted vec=%x fn=%02x -> pc=%08x\n",
+				  vec, psxRegs.GPR.n.t1 & 0xff, pc);
+		}
+	}
+	return pc;
+}
+#endif
+
 R3000Acpu psxLightrec =
 {
 	lightrec_plugin_init,
@@ -709,18 +1328,3 @@ R3000Acpu psxLightrec =
 	lightrec_plugin_shutdown,
 };
 
-/* Implement the sysconf() symbol which is needed by GNU Lightning */
-long sysconf(int name)
-{
-	switch (name) {
-	case _SC_PAGE_SIZE:
-		return 4096;
-	default:
-		return -EINVAL;
-	}
-}
-
-mode_t umask(mode_t mask)
-{
-	return mask;
-}

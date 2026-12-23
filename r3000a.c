@@ -33,17 +33,22 @@
 R3000Acpu *psxCpu;
 psxRegisters psxRegs;
 extern bool needInitCpu;
+#ifdef __WIIU__
+extern void wiiu_log_write_safe(const char *);
+#endif
 
 int psxInit() {
 
 	if (Config.Cpu == DYNACORE_INTERPRETER) {
 		psxCpu = &psxInt;
 	}
-#if defined(__x86_64__) || defined(__i386__) || defined(__sh__) || defined(__ppc__) || defined(HW_RVL) || defined(HW_DOL)
+#if defined(__x86_64__) || defined(__i386__) || defined(__sh__) || defined(__ppc__) || defined(HW_RVL) || defined(HW_DOL) || defined(__WIIU__)
 	if (Config.Cpu == DYNACORE_DYNAREC)
 	{
 		psxCpu = &psxLightrec;
 	}
+#endif
+#if defined(HW_RVL) || defined(HW_DOL)
 	if (Config.Cpu == DYNACORE_DYNAREC_OLD)
 	{
 		psxCpu = &psxRec;
@@ -56,7 +61,12 @@ int psxInit() {
 
 	if (needInitCpu)
 	{
-		return psxCpu->Init();
+		int r = psxCpu->Init();
+		if (r != 0 && Config.Cpu == DYNACORE_DYNAREC) {
+			psxCpu = &psxInt;
+			r = psxCpu->Init();
+		}
+		return r;
 	}
 	else
 	{
@@ -66,6 +76,9 @@ int psxInit() {
 
 void psxReset() {
 	bool introBypassed = FALSE;
+#ifdef __WIIU__
+	wiiu_log_write_safe("[rs0] psxReset\n");
+#endif
 	psxMemReset();
 
 	memset(&psxRegs, 0, sizeof(psxRegs));
@@ -81,6 +94,9 @@ void psxReset() {
 
 	psxCpu->ApplyConfig();
 	psxCpu->Reset();
+#ifdef __WIIU__
+	wiiu_log_write_safe("[rs1] cpu reset\n");
+#endif
 
 	psxHwReset();
 	psxBiosInit();
@@ -91,7 +107,13 @@ void psxReset() {
 	Config.pR3000Fix = 0;
 
 	if (!Config.HLE) {
+#ifdef __WIIU__
+		wiiu_log_write_safe("[rs2] pre-BIOS\n");
+#endif
 		psxExecuteBios();
+#ifdef __WIIU__
+		wiiu_log_write_safe("[rs3] post-BIOS\n");
+#endif
 		if (psxRegs.pc == 0x80030000 && LoadCdBios == BOOTTHRUBIOS_NO) {
 			introBypassed = BiosBootBypass();
 		}
@@ -116,9 +138,21 @@ void psxShutdown() {
 	psxMemShutdown();
 }
 
+unsigned long wiiu_exc_count;
+#ifdef __WIIU__
+u32 wiiu_exc_log[16][3];
+int wiiu_exc_log_i;
+#endif
 // cp0 is passed separately for lightrec to be less messy
 void psxException(u32 cause, enum R3000Abdt bdt, psxCP0Regs *cp0) {
 	u32 opcode = intFakeFetch(psxRegs.pc);
+	wiiu_exc_count++;
+#ifdef __WIIU__
+	wiiu_exc_log[wiiu_exc_log_i][0] = cause;
+	wiiu_exc_log[wiiu_exc_log_i][1] = psxRegs.pc;
+	wiiu_exc_log[wiiu_exc_log_i][2] = cp0->n.Cause;
+	wiiu_exc_log_i = (wiiu_exc_log_i + 1) & 15;
+#endif
 
 	if (unlikely(!Config.HLE && (opcode >> 25) == 0x25)) {
 		// "hokuto no ken" / "Crash Bandicot 2" ...
@@ -149,6 +183,12 @@ void psxException(u32 cause, enum R3000Abdt bdt, psxCP0Regs *cp0) {
 extern u32 psxNextCounter, psxNextsCounter;
 void psxBranchTest() {
 
+#ifdef __WIIU__
+	{ extern volatile int wiiu_gamecode_seen;
+	  if (!wiiu_gamecode_seen && psxRegs.pc >= 0x80010000 &&
+	      psxRegs.pc < 0x80800000)
+		  wiiu_gamecode_seen = 1; }
+#endif
 	if ((psxRegs.cycle - psxNextsCounter) >= psxNextCounter)
 		psxRcntUpdate();
 
@@ -235,8 +275,35 @@ void psxBranchTest() {
 	psxRegs.CP0.n.Cause &= ~0x400;
 	if (psxHu32(0x1070) & psxHu32(0x1074))
 		psxRegs.CP0.n.Cause |= 0x400;
-	if (((psxRegs.CP0.n.Cause | 1) & psxRegs.CP0.n.SR & 0x401) == 0x401)
+	if (((psxRegs.CP0.n.Cause | 1) & psxRegs.CP0.n.SR & 0x401) == 0x401) {
+#ifdef __WIIU__
+		{
+			extern int wiiu_mcd_trace;
+			extern unsigned int sio_mcdst(void);
+			static int in_n;
+			u32 st = psxHu32(0x1070);
+			if (wiiu_mcd_trace && in_n < 96 && (sio_mcdst() || (st & 0x80))) {
+				in_n++;
+				SysPrintf("[cpuirq] irq pc=%08x istat=%04x imask=%04x sr=%08x mcdst=%d\n",
+					psxRegs.pc, st, psxHu32(0x1074), psxRegs.CP0.n.SR, sio_mcdst());
+			}
+		}
+#endif
 		psxException(0, 0, &psxRegs.CP0);
+	}
+
+#ifdef __WIIU__
+	{
+		extern volatile int wiiu_state_request;
+		extern void wiiu_state_poll(void);
+		if (wiiu_state_request)
+			wiiu_state_poll();
+	}
+	{
+		extern void wiiu_emu_tick(void);
+		wiiu_emu_tick();
+	}
+#endif
 }
 
 void psxJumpTest() {
@@ -272,11 +339,20 @@ void psxJumpTest() {
 
 void psxExecuteBios() {
 	int i;
+	SysPrintf("[WiiStation] psxExecuteBios: starting BIOS boot loop\n");
+#ifdef __WIIU__
+	wiiu_log_write_safe("[xb0] bios loop\n");
+#endif
 	for (i = 0; i < 5000000; i++) {
 		psxCpu->ExecuteBlock(EXEC_CALLER_BOOT);
 		if ((psxRegs.pc & 0xff800000) == 0x80000000)
 			break;
 	}
+	SysPrintf("[WiiStation] psxExecuteBios: finished after %d iterations, pc=%08x\n", i, psxRegs.pc);
+#ifdef __WIIU__
+	{ char b[96]; snprintf(b, sizeof(b), "[xb1] bios done i=%d pc=%08x\n",
+			       i, psxRegs.pc); wiiu_log_write_safe(b); }
+#endif
 	if (psxRegs.pc != 0x80030000)
 		SysPrintf("non-standard BIOS detected (%d, %08x)\n", i, psxRegs.pc);
 }

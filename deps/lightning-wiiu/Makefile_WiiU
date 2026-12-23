@@ -1,0 +1,21 @@
+ifeq ($(strip $(DEVKITPPC)),)
+$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>devkitPPC")
+endif
+CC	:= $(DEVKITPPC)/bin/powerpc-eabi-gcc
+AR	:= $(DEVKITPPC)/bin/powerpc-eabi-ar
+CFLAGS	:= -DHAVE_CONFIG_H -Isrc -Iinclude -D_GNU_SOURCE -DNDEBUG \
+	   -g -O2 -D__powerpc__ -D__ppc__
+OBJS	:= $(addprefix obj/,jit_disasm.o jit_memory.o jit_note.o jit_print.o jit_size.o lightning.o)
+
+lib/liblightning.a: $(OBJS)
+	@mkdir -p lib
+	@rm -f $@
+	$(AR) cr $@ $(OBJS)
+
+obj/%.o: src/lib/%.c $(wildcard src/lib/*.c) src/config.h $(wildcard include/*.h include/lightning/*.h)
+	@mkdir -p obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf obj lib
+.PHONY: clean

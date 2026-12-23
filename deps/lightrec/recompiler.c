@@ -179,6 +179,11 @@ static void * lightrec_recompiler_thd(void *d)
 	struct recompiler_thd *thd = d;
 	struct recompiler *rec = container_of(thd, struct recompiler, thds[thd->tid]);
 
+#ifdef __WIIU__
+	{ extern void wiiu_rec_thr_set(unsigned int tid);
+	  wiiu_rec_thr_set(thd->tid); }
+#endif
+
 	pthread_mutex_lock(&rec->mutex);
 
 	while (!rec->stop) {

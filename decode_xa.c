@@ -57,7 +57,44 @@ void ADPCM_InitDecode(ADPCM_Decode_t *decp) {
 
 static typPcmDecode decodeTmp;
 
+#ifdef __WIIU__
+static void psDecodeBlock16(register void* decodeTmp, register s16 *destp, register s32 inc)
+{
+    typPcmDecode *dt = (typPcmDecode *)decodeTmp;
+    const u16 *vp = (const u16 *)(uintptr_t)dt->vblockp;
+    f32 *fy = (f32 *)(uintptr_t)dt->decpAddr;
+    f32 y0 = fy[0], y1 = fy[1];
+    const f32 ik0 = dt->IK0, ik1 = dt->IK1;
+    const int range = dt->range;
+    u8 *dp = (u8 *)destp;
+    int i;
+
+    for (i = 0; i < 7; i++) {
+        const u16 y = vp[i];
+        f32 v0 = (s16)((y << 12) & 0xf000) >> range;
+        f32 v1 = (s16)((y <<  8) & 0xf000) >> range;
+        f32 v2 = (s16)((y <<  4) & 0xf000) >> range;
+        f32 v3 = (s16)( y         & 0xf000) >> range;
+        f32 s0 = v0 + ik0 * y0 + ik1 * y1;
+        f32 s1 = v1 + ik0 * s0 + ik1 * y0;
+        f32 s2 = v2 + ik0 * s1 + ik1 * s0;
+        f32 s3 = v3 + ik0 * s2 + ik1 * s1;
+        s32 w;
+        y1 = s2; y0 = s3;
+        w = lrintf(s0); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s1); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s2); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s3); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+    }
+    fy[0] = y0; fy[1] = y1;
+}
+#else
 extern void psDecodeBlock16(register void* decodeTmp, register s16 *destp, register s32 inc);
+#endif
 
 static __inline void ADPCM_DecodeBlock16( ADPCM_Decode_t *decp, u8 filter_range, const void *vblockp, short *destp, int inc ) {
     int i;

@@ -681,6 +681,30 @@ void lightrec_regcache_leave_branch(struct regcache *cache,
 		      sizeof(cache->lightrec_regs), regs);
 }
 
+int lightrec_regcache_diff(struct regcache *cache,
+			   const struct native_register *snap)
+{
+	const struct native_register *r1 =
+		lightning_reg_to_lightrec(cache, JIT_R1);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cache->lightrec_regs); i++) {
+		const struct native_register *a = &cache->lightrec_regs[i];
+		const struct native_register *b = &snap[i];
+
+		if (a == r1)
+			continue;
+		if (a->prio != b->prio ||
+		    a->emulated_register != b->emulated_register ||
+		    a->extended != b->extended ||
+		    a->zero_extended != b->zero_extended ||
+		    (a->prio == REG_IS_TEMP_VALUE && a->value != b->value))
+			return (int)i;
+	}
+
+	return -1;
+}
+
 void lightrec_regcache_reset(struct regcache *cache)
 {
 	memset(&cache->lightrec_regs, 0, sizeof(cache->lightrec_regs));

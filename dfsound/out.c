@@ -14,6 +14,19 @@ static int driver_count;
 	out_register_##d(&out_drivers[driver_count++]); \
 }
 
+static int  null_init(void)  { return 0; }
+static int  null_busy(void)  { return 0; }
+static int  null_feed(void *p, int n) { (void)p; (void)n; return 0; }
+static void null_finish(void) {}
+
+static struct out_driver null_driver = {
+	.name   = "null",
+	.init   = null_init,
+	.busy   = null_busy,
+	.feed   = null_feed,
+	.finish = null_finish,
+};
+
 void SetupSound(void)
 {
 	int i;
@@ -31,9 +44,9 @@ void SetupSound(void)
 		if (out_drivers[i].init() == 0)
 			break;
 
-	if (i < 0 || i >= driver_count) {
-		//printf("the impossible happened\n");
-		abort();
+	if (i >= driver_count) {
+		out_current = &null_driver;
+		return;
 	}
 
 	out_current = &out_drivers[i];

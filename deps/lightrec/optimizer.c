@@ -396,7 +396,7 @@ static bool opcode_is_load(union code op)
 	}
 }
 
-static bool opcode_is_store(union code op)
+bool opcode_is_store(union code op)
 {
 	switch (op.i.op) {
 	case OP_SB:
@@ -418,7 +418,7 @@ bool opcode_has_load_delay(union code op)
 		|| opcode_is_mfc(op);
 }
 
-static u8 opcode_get_io_size(union code op)
+u8 opcode_get_io_size(union code op)
 {
 	switch (op.i.op) {
 	case OP_LB:

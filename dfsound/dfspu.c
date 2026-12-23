@@ -19,6 +19,7 @@
  ***************************************************************************/
 
 #include <assert.h>
+#include <malloc.h>
 #include "stdafx.h"
 
 #define _IN_SPU
@@ -275,12 +276,77 @@ static void StartSoundSB(sample_buf *sb)
     ResetInterpolation(sb);
 }
 
+#ifdef __WIIU__
+unsigned int wiiu_spu_keyon_n, wiiu_spu_cull_n, wiiu_spu_cullsmp,
+	wiiu_spu_calls, wiiu_spu_audsum, wiiu_spu_cdda_n,
+	wiiu_spu_cullpos, wiiu_spu_keypos, wiiu_spu_cullenv,
+	wiiu_spu_culldec, wiiu_spu_cullch, wiiu_setcdvol_n,
+	wiiu_setcdvol_l, wiiu_mixcd_call, wiiu_mixcd_smp,
+	wiiu_xa_pending, wiiu_xa_feed_n, wiiu_spu_keych,
+	wiiu_mvol_l, wiiu_mvol_r, wiiu_mvol0_n,
+	wiiu_gqr3_setup_rb, wiiu_gqr3_setup_n;
+unsigned long long wiiu_ssum_lum, wiiu_ps_lum,
+	wiiu_xav_lum, wiiu_mixout_lum, wiiu_xap_lum;
+
+int wiiu_spu_state_snprintf(char *buf, int n)
+{
+ int ch = wiiu_spu_cullch & 0x1f;
+ unsigned long long ringsum = 0, pcmsum = 0;
+ const unsigned int *wp = spu.XAPlay;
+ int i;
+ for (i = 0; i < 4096 && wp != spu.XAFeed; i++) {
+  unsigned int v = *wp++;
+  if (wp == spu.XAEnd) wp = spu.XAStart;
+  ringsum += (unsigned int)(short)v + (unsigned int)(short)(v >> 16);
+ }
+ if (spu.xapGlobal) {
+  const short *pp = spu.xapGlobal->pcm;
+  int lim = spu.xapGlobal->nsamples * (spu.xapGlobal->stereo ? 2 : 1);
+  if (lim > 16384) lim = 16384;
+  for (i = 0; i < lim; i++) { int s = pp[i]; pcmsum += (unsigned)(s < 0 ? -s : s); }
+ }
+ unsigned int gqr3 = 0, hid2 = 0;
+ return snprintf(buf, n,
+  "cdv=%02x/%02x/%02x/%02x xavol=%x/%x ctrl=%04x setvol=%u@%08x\n"
+  "xa=%u mixcd=%u/%usmp pend=%u xaring=%ld/%ld rep=%d rsum=%llu\n"
+  "xapG=%p ns=%d fq=%d st=%d sinc=%d nsz=%d psum=%llu\n"
+  "mvol=%d/%d mvol0=%u raw=%04x/%04x lum=%llu/%llu\n"
+  "xavlum=%llu molum=%llu gqr3=%08x hid2=%08x gqrset=%u@%08x\n"
+  "cullenv=%u culldec=%u ch=%d regs s=%04x l=%04x p=%04x v=%04x/%04x a=%04x/%04x\n",
+  spu.cdv.ll & 0xff, spu.cdv.lr & 0xff, spu.cdv.rl & 0xff, spu.cdv.rr & 0xff,
+  spu.iLeftXAVol & 0xffff, spu.iRightXAVol & 0xffff,
+  spu.spuCtrl & 0xffff, wiiu_setcdvol_n, wiiu_setcdvol_l,
+  wiiu_xa_feed_n, wiiu_mixcd_call, wiiu_mixcd_smp, wiiu_xa_pending,
+  (long)(spu.XAPlay - spu.XAStart), (long)(spu.XAFeed - spu.XAStart),
+  spu.XARepeat, ringsum,
+  spu.xapGlobal,
+  spu.xapGlobal ? spu.xapGlobal->nsamples : -1,
+  spu.xapGlobal ? spu.xapGlobal->freq : -1,
+  spu.xapGlobal ? spu.xapGlobal->stereo : -1,
+  spu.xapGlobal ? spu.xapGlobal->sinc : -1,
+  spu.xapGlobal ? spu.xapGlobal->newSize : -1,
+  pcmsum,
+  wiiu_mvol_l, wiiu_mvol_r, wiiu_mvol0_n,
+  regAreaGet(H_SPUmvolL) & 0xffff, regAreaGet(H_SPUmvolR) & 0xffff,
+  wiiu_ssum_lum, wiiu_ps_lum,
+  wiiu_xav_lum, wiiu_mixout_lum, gqr3, hid2,
+  wiiu_gqr3_setup_n, wiiu_gqr3_setup_rb,
+  wiiu_spu_cullenv, wiiu_spu_culldec, ch,
+  regAreaGetCh(ch, 6) & 0xffff, regAreaGetCh(ch, 0xe) & 0xffff,
+  regAreaGetCh(ch, 4) & 0xffff, regAreaGetCh(ch, 0) & 0xffff,
+  regAreaGetCh(ch, 2) & 0xffff, regAreaGetCh(ch, 8) & 0xffff,
+  regAreaGetCh(ch, 0xa) & 0xffff);
+}
+#endif
 static void StartSoundMain(int ch)
 {
  SPUCHAN *s_chan = &spu.s_chan[ch];
 
  StartADSR(ch);
  StartREVERB(ch);
+#ifdef __WIIU__
+ wiiu_spu_keyon_n++;
+#endif
 
  s_chan->prevflags = 2;
  s_chan->iSBPos = 27;
@@ -288,6 +354,10 @@ static void StartSoundMain(int ch)
  s_chan->bStarting = 1;
 
  s_chan->pCurr = spu.spuMemC + ((regAreaGetCh(ch, 6) & ~1) << 3);
+#ifdef __WIIU__
+ wiiu_spu_keypos = (unsigned int)(s_chan->pCurr - spu.spuMemC);
+ wiiu_spu_keych = ch;
+#endif
 
  spu.dwNewChannel&=~(1<<ch);                           // clear new channel bit
  spu.dwChannelDead&=~(1<<ch);
@@ -379,7 +449,44 @@ static f32 FK1[16] = {
 };
 
 static typPcmDecode decodeTmp;
+#ifdef __WIIU__
+static void psDecodePcmBlock(register void* decodeTmp, register s16 *destp, register s32 inc)
+{
+    typPcmDecode *dt = (typPcmDecode *)decodeTmp;
+    const u16 *vp = (const u16 *)(uintptr_t)dt->vblockp;
+    f32 *fy = (f32 *)(uintptr_t)dt->decpAddr;
+    f32 y0 = fy[0], y1 = fy[1];
+    const f32 ik0 = dt->IK0, ik1 = dt->IK1;
+    const int range = dt->range;
+    u8 *dp = (u8 *)destp;
+    int i;
+
+    for (i = 0; i < 7; i++) {
+        const u16 y = vp[i];
+        f32 v0 = (s16)((y <<  4) & 0xf000) >> range;
+        f32 v1 = (s16)( y         & 0xf000) >> range;
+        f32 v2 = (s16)((y << 12) & 0xf000) >> range;
+        f32 v3 = (s16)((y <<  8) & 0xf000) >> range;
+        f32 s0 = v0 + ik0 * y0 + ik1 * y1;
+        f32 s1 = v1 + ik0 * s0 + ik1 * y0;
+        f32 s2 = v2 + ik0 * s1 + ik1 * s0;
+        f32 s3 = v3 + ik0 * s2 + ik1 * s1;
+        s32 w;
+        y1 = s2; y0 = s3;
+        w = lrintf(s0); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s1); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s2); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+        w = lrintf(s3); if (w > 32767) w = 32767; else if (w < -32768) w = -32768;
+        *(s16 *)dp = (s16)w; dp += inc;
+    }
+    fy[0] = y0; fy[1] = y1;
+}
+#else
 extern void psDecodePcmBlock(register void* decodeTmp, register s16 *destp, register s32 inc);
+#endif
 
 static void decode_block_data(s16 *dest, const unsigned char *src, int predict_nr, int shift_factor, void *lastF0F1)
 {
@@ -434,6 +541,9 @@ static int decode_block(void *unused, int ch, s16 *SB)
 
  start = s_chan->pCurr;                    // set up the current pos
  if (start - spu.spuMemC < 0x1000) {       // ?
+#ifdef __WIIU__
+  wiiu_spu_cullpos = (unsigned int)(start - spu.spuMemC) | 0x80000000u;
+#endif
   //log_unhandled("ch%02d plays decode bufs @%05lx\n",
   //  ch, (long)(start - spu.spuMemC));
   ret = 1;
@@ -441,8 +551,12 @@ static int decode_block(void *unused, int ch, s16 *SB)
 
  if (s_chan->prevflags & 1)                // 1: stop/loop
  {
-  if (!(s_chan->prevflags & 2))
+  if (!(s_chan->prevflags & 2)) {
+#ifdef __WIIU__
+   wiiu_spu_cullpos = (unsigned int)(start - spu.spuMemC);
+#endif
    ret = 1;
+  }
 
   start = s_chan->pLoop;
  }
@@ -848,6 +962,14 @@ static void do_channels(int ns_to)
  }
 
  mask = spu.dwChannelsAudible & 0xffffff;
+#ifdef __WIIU__
+ {
+  unsigned int m = mask, pc = 0;
+  while (m) { pc += m & 1; m >>= 1; }
+  wiiu_spu_calls++;
+  wiiu_spu_audsum += pc;
+ }
+#endif
  for (ch = 0; mask != 0; ch++, mask >>= 1)         // loop em all...
   {
    if (!(mask & 1)) continue;                      // channel not playing? next
@@ -860,8 +982,17 @@ static void do_channels(int ns_to)
           &spu.sb[ch], s_chan->sinc, &s_chan->spos, &s_chan->iSBPos);
 
    if (!s_chan->bStarting) {
+#ifdef __WIIU__
+    int d0 = d;
+#endif
     d = MixADSR(&s_chan->ADSRX, d);
     if (d < ns_to) {
+#ifdef __WIIU__
+     wiiu_spu_cull_n++;
+     wiiu_spu_cullsmp += (unsigned)d;
+     wiiu_spu_cullch = ch;
+     if (d0 < ns_to) wiiu_spu_culldec++; else wiiu_spu_cullenv++;
+#endif
      spu.dwChannelsAudible &= ~(1 << ch);
      s_chan->ADSRX.State = ADSR_RELEASE;
      s_chan->ADSRX.EnvelopeVol = 0;
@@ -1017,8 +1148,14 @@ static void do_samples_finish(int *SSumLR, int ns_to,
   //vol_l = vol_l * spu_config.iVolume >> 10;
   //vol_r = vol_r * spu_config.iVolume >> 10;
 
+#ifdef __WIIU__
+  wiiu_mvol_l = vol_l; wiiu_mvol_r = vol_r;
+#endif
   if (!(vol_l | vol_r))
    {
+#ifdef __WIIU__
+    wiiu_mvol0_n++;
+#endif
     // muted? (rare)
     memset(spu.pS, 0, ns_to * 2 * sizeof(spu.pS[0]));
     memset(SSumLR, 0, ns_to * 2 * sizeof(SSumLR[0]));
@@ -1028,9 +1165,15 @@ static void do_samples_finish(int *SSumLR, int ns_to,
   for (ns = 0; ns < ns_to * 2; )
    {
     d = SSumLR[ns]; SSumLR[ns] = 0;
+#ifdef __WIIU__
+    wiiu_ssum_lum += (unsigned)(d < 0 ? -d : d);
+#endif
     d = d * vol_l >> 14;
     ssat32_to_16(d);
     *spu.pS++ = d;
+#ifdef __WIIU__
+    wiiu_ps_lum += (unsigned)(d < 0 ? -d : d);
+#endif
     ns++;
 
     d = SSumLR[ns]; SSumLR[ns] = 0;
@@ -1122,6 +1265,9 @@ void DF_SPUplayADPCMchannel(xa_decode_t *xap, unsigned int cycle, int is_start)
 {
  if(!xap)       return;
  if(!xap->freq) return;                // no xa freq ? bye
+#ifdef __WIIU__
+ wiiu_xa_feed_n++;
+#endif
 
  if (is_start)
   spu.XAPlay = spu.XAFeed = spu.XAStart;
@@ -1142,6 +1288,9 @@ int DF_SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int unused
  if (spu.CDDAPlay == spu.CDDAFeed)
   do_samples(cycle, 1);                // catch up to prevent source underflows later
 
+#ifdef __WIIU__
+ wiiu_spu_cdda_n++;
+#endif
  FeedCDDA((unsigned char *)pcm, nbytes);
  spu.cdClearSamples = 512;
  return 0;
@@ -1150,6 +1299,10 @@ int DF_SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int unused
 void DF_SPUsetCDvol(unsigned char ll, unsigned char lr,
   unsigned char rl, unsigned char rr, unsigned int cycle)
 {
+#ifdef __WIIU__
+ wiiu_setcdvol_n++;
+ wiiu_setcdvol_l = ll << 24 | lr << 16 | rl << 8 | rr;
+#endif
  if (spu.XAPlay != spu.XAFeed || spu.CDDAPlay != spu.CDDAFeed)
   do_samples(cycle, 1);
  spu.cdv.ll = ll;
@@ -1177,6 +1330,10 @@ extern char CDDABuf[CDDA_BUFFER_SIZE];
 // SETUPSTREAMS: init most of the spu buffers
 static void SetupStreams(void)
 {
+#ifdef __WIIU__
+    wiiu_gqr3_setup_rb = 0;
+    wiiu_gqr3_setup_n++;
+#endif
     spu.pSpuBuffer = (unsigned char *)pSpuBuffer;      // alloc mixing buffer
    //spu.whichBuffer = 0;
    //spu.pSpuBuffer = spu.spuBuffer[spu.whichBuffer];            // alloc mixing buffer
@@ -1239,7 +1396,12 @@ long DF_SPUinit(void)
   spu_config.iTempo = 0;
   spu_config.iUseThread = 0; // no effect if only 1 core is detected
 
+#ifdef __WIIU__
+  if (!spu.spuMemC)
+   spu.spuMemC = (unsigned char *)memalign(32, SPU_BUF_SIZE);
+#else
   spu.spuMemC = (unsigned char  *)SPU_BUF_LO;
+#endif
   InitADSR();
 
   spu.s_chan = (SPUCHAN *)s_chan;

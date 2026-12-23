@@ -1,0 +1,28 @@
+/*
+ * PolyLatte - PlayStation emulator for the Wii U
+ * Copyright (C) 2026 Etsitpab
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#version 450
+#extension GL_ARB_separate_shader_objects : require
+
+layout(location = 0) in vec2 v_coord;
+layout(binding = 0) uniform usampler2D fb;
+layout(location = 0) out vec4 fragColor;
+
+vec3 dec(ivec2 p, ivec2 sz) {
+    uint r = texelFetch(fb, clamp(p, ivec2(0), sz - 1), 0).r;
+    return vec3(float(r & 31u), float((r >> 5u) & 31u),
+                float((r >> 10u) & 31u)) * (1.0 / 31.0);
+}
+
+void main() {
+    ivec2 sz = textureSize(fb, 0);
+    vec2 t = v_coord * vec2(sz) - 0.5;
+    vec2 fl = floor(t);
+    vec2 f = t - fl;
+    ivec2 i = ivec2(fl);
+    vec3 a = mix(dec(i, sz), dec(i + ivec2(1, 0), sz), f.x);
+    vec3 b = mix(dec(i + ivec2(0, 1), sz), dec(i + ivec2(1, 1), sz), f.x);
+    fragColor = vec4(mix(a, b, f.y), 1.0);
+}

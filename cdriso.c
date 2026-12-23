@@ -32,8 +32,16 @@
 #include "deps/libchdr/include/libchdr/chd.h"
 #endif // USE_LIBCHDR
 
+#ifndef __WIIU__
 #include <ogc/lwp.h>
 #include <ogc/mutex.h>
+#else
+extern unsigned long long OSGetSystemTime(void);
+typedef unsigned long long OSTime;
+#include "Gamecube/platform/wiiu/wiiu_ctr.h"
+extern unsigned long long wiiu_tb_now(void);
+extern unsigned long long wiiu_tb_us(unsigned long long dt);
+#endif
 
 #include <sys/time.h>
 #include <unistd.h>
@@ -103,6 +111,7 @@ struct trackinfo {
 	char length[3];		// MSF-format
 	FILE *handle;		// for multi-track images CDDA
 	unsigned int start_offset; // byte offset from start of above file (chd: sector offset)
+	unsigned int file_base;
 };
 
 #define MAXTRACKS 100 /* How many tracks can a CD hold? */
@@ -172,6 +181,37 @@ static void set_static_stdio_buffer(FILE *f)
 	}
 #endif
 }
+
+#ifdef __WIIU__
+#include "Gamecube/platform/wiiu/wiiu_freeze_site.h"
+static size_t cd_fread_t(void *d, size_t s, size_t n, FILE *f)
+	{ size_t r; wiiu_freeze_site = FS_SITE_CD_READ;
+	  r = fread(d, s, n, f); wiiu_freeze_site = FS_SITE_NONE; return r; }
+static int cd_fseek_t(FILE *f, long o, int w)
+	{ int r; wiiu_freeze_site = FS_SITE_CD_SEEK;
+	  r = fseek(f, o, w); wiiu_freeze_site = FS_SITE_NONE; return r; }
+static FILE *cd_fopen_t(const char *p, const char *m)
+	{ FILE *r; wiiu_freeze_site = FS_SITE_CD_OPEN;
+	  r = fopen(p, m); wiiu_freeze_site = FS_SITE_NONE; return r; }
+static int cd_fclose_t(FILE *f)
+	{ int r; wiiu_freeze_site = FS_SITE_CD_CLOSE;
+	  r = fclose(f); wiiu_freeze_site = FS_SITE_NONE; return r; }
+#define fread(a,b,c,d)  cd_fread_t(a,b,c,d)
+#define fseek(a,b,c)    cd_fseek_t(a,b,c)
+#define fopen(a,b)      cd_fopen_t(a,b)
+#define fclose(a)       cd_fclose_t(a)
+#endif
+
+#ifdef __WIIU__
+extern void wiiu_cdra_open(const char *path, FILE *f);
+extern void wiiu_cdra_close(FILE *f);
+extern int wiiu_cdra_read(FILE *f, long off, void *dest, int len);
+#define CDRA_OPEN(p, f)  wiiu_cdra_open(p, f)
+#define CDRA_CLOSE(f)    wiiu_cdra_close(f)
+#else
+#define CDRA_OPEN(p, f)  ((void)0)
+#define CDRA_CLOSE(f)    ((void)0)
+#endif
 
 // this function tries to get the .toc file of the given .bin
 // the necessary data is put into the ti (trackinformation)-array
@@ -462,6 +502,7 @@ static int parsecue(const char *isofile) {
 				multifile = 1;
 				sector_offs += file_len;
 			}
+			ti[numtracks + 1].file_base = sector_offs - 2 * 75;
 
 			file_len = 0;
 			if (ti[numtracks + 1].handle == NULL) {
@@ -477,9 +518,11 @@ static int parsecue(const char *isofile) {
 				(strcmp(isofile + strlen(isofile) - 4, ".cue") == 0 ||
 				strncasecmp(isofile + strlen(isofile) - 4, ".cd", 3) == 0)) {
 				// user selected .cue/.cdX as image file, use it's data track instead
+				CDRA_CLOSE(cdHandle);
 				fclose(cdHandle);
 				cdHandle = fopen(filepath, "rb");
 				set_static_stdio_buffer(cdHandle);
+				CDRA_OPEN(filepath, cdHandle);
 			}
 		}
 	}
@@ -1092,6 +1135,12 @@ static int opensbifile(const char *isoname) {
 static int cdread_normal(FILE *f, unsigned int base, void *dest, int sector)
 {
 	int ret;
+#ifdef __WIIU__
+	ret = wiiu_cdra_read(f, (long)base + (long)sector * CD_FRAMESIZE_RAW,
+			     dest, CD_FRAMESIZE_RAW);
+	if (ret > 0)
+		return ret;
+#endif
 	if (fseek(f, base + sector * CD_FRAMESIZE_RAW, SEEK_SET))
 		goto fail_io;
 	ret = fread(dest, 1, CD_FRAMESIZE_RAW, f);
@@ -1371,6 +1420,7 @@ static long CALLBACK ISOopen(void) {
 	}
 
 	set_static_stdio_buffer(cdHandle);
+	CDRA_OPEN(GetIsoFile(), cdHandle);
 	sprintf(image_str, "Loaded CD Image: %s", GetIsoFile());
 
 	cddaBigEndian = TRUE;
@@ -1445,9 +1495,11 @@ static long CALLBACK ISOopen(void) {
 		}
 		if (tmpf != NULL) {
 			bin_filename = alt_bin_filename;
+			CDRA_CLOSE(cdHandle);
 			fclose(cdHandle);
 			cdHandle = tmpf;
 			set_static_stdio_buffer(cdHandle);
+			CDRA_OPEN(alt_bin_filename, cdHandle);
 			fseeko(cdHandle, 0, SEEK_END);
 
 			isoFile.size = ftello(cdHandle);
@@ -1493,6 +1545,7 @@ static long CALLBACK ISOclose(void) {
 	int i;
 
 	if (cdHandle != NULL) {
+		CDRA_CLOSE(cdHandle);
 		fclose(cdHandle);
 		cdHandle = NULL;
 	}
@@ -1612,6 +1665,7 @@ static void DecodeRawSubData(void) {
 static long CALLBACK ISOreadTrack(unsigned char *time) {
 	//int sector = MSF2SECT(btoi(time[0]), btoi(time[1]), btoi(time[2]));
 	int sector = MSF2SECT((time[0]), (time[1]), btoi(time[2]));
+	FILE *f = cdHandle;
 	long ret;
 
 	if (cdHandle == NULL) {
@@ -1621,9 +1675,40 @@ static long CALLBACK ISOreadTrack(unsigned char *time) {
 	if (pregapOffset && sector >= pregapOffset)
 		sector -= 2 * 75;
 
-	ret = cdimg_read_func(cdHandle, 0, cdbuffer, sector);
-	if (ret <= 0)
+	if (multifile) {
+		int i;
+		unsigned int base = 0;
+		for (i = 2; i <= numtracks; i++) {
+			if (ti[i].handle == NULL)
+				continue;
+			if (sector < (int)ti[i].file_base)
+				break;
+			f = ti[i].handle;
+			base = ti[i].file_base;
+		}
+		sector -= base;
+	}
+
+	{
+#if defined(__WIIU__)
+		extern unsigned long long wiiu_io_us;
+		extern ws_phset wiiu_ph;
+		OSTime _iot0 = wiiu_tb_now();
+		int _pv = wiiu_ph.cur;
+		ws_ph_switch(&wiiu_ph, WS_PH_IO, (unsigned long long)_iot0);
+#endif
+		ret = cdimg_read_func(f, 0, cdbuffer, sector);
+#if defined(__WIIU__)
+		wiiu_io_us += (unsigned long long)wiiu_tb_us(wiiu_tb_now() - _iot0);
+		ws_ph_switch(&wiiu_ph, _pv, (unsigned long long)wiiu_tb_now());
+#endif
+	}
+	if (ret <= 0) {
+#if defined(__WIIU__)
+		SysPrintf("[cdr] ISOreadTrack FAIL sector=%d ret=%ld\n", sector, ret);
+#endif
 		return 0;
+	}
 
 	return 1;
 }

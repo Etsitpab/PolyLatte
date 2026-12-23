@@ -13,6 +13,13 @@
 #include <string.h>
 #include <stdlib.h> /* for calloc */
 
+#ifdef __WIIU__
+#include <coreinit/time.h>
+unsigned long long wiiu_gcmd_ticks;
+#include <coreinit/memheap.h>
+#include <coreinit/memexpheap.h>
+#include "Gamecube/platform/wiiu/wiiu_ctr.h"
+#endif
 #include "gpu.h"
 #include "gpu_timing.h"
 #include "../gpu.h" // meh
@@ -56,6 +63,7 @@ static noinline void do_reset(void)
   memset(gpu.regs, 0, sizeof(gpu.regs));
   for (i = 0; i < sizeof(gpu.ex_regs) / sizeof(gpu.ex_regs[0]); i++)
     gpu.ex_regs[i] = (0xe0 + i) << 24;
+
   gpu.status = 0x14802000;
   gpu.gp0 = 0;
   gpu.regs[3] = 1;
@@ -252,6 +260,12 @@ static int map_vram(void)
     gpu.vram += (4096 / 2);
     // Align
     gpu.vram = (uint16_t*)(((uintptr_t)gpu.vram + (VRAM_ALIGN-1)) & ~(VRAM_ALIGN-1));
+    {
+      extern unsigned char  *psxVub;
+      extern unsigned short *psxVuw;
+      psxVub = (unsigned char*)gpu.vram;
+      psxVuw = gpu.vram;
+    }
     return 0;
   }
   else {
@@ -586,7 +600,7 @@ static void do_vram_copy(const uint32_t *params, int *cpu_cycles)
       memcpy(VRAM_MEM_XY(dx, dy1 & 0x1ff), VRAM_MEM_XY(sx, sy1 & 0x1ff), w * 2);
   }
 
-  renderer_update_caches(dx, dy, w, h, 0);
+  renderer_vram_copy(sx, sy, dx, dy, w, h);
 }
 
 static noinline int do_cmd_list_skip(uint32_t *data, int count, int *last_cmd)
@@ -639,8 +653,9 @@ static noinline int do_cmd_list_skip(uint32_t *data, int count, int *last_cmd)
       default:
         if (cmd == 0xe3)
           skip = decide_frameskip_allow(GETLE32(&list[0]));
-        if ((cmd & 0xf8) == 0xe0)
+        if ((cmd & 0xf8) == 0xe0) {
           gpu.ex_regs[cmd & 7] = GETLE32(&list[0]);
+        }
         break;
     }
     if (0x80 <= cmd && cmd <= 0xdf)
@@ -654,7 +669,7 @@ static noinline int do_cmd_list_skip(uint32_t *data, int count, int *last_cmd)
   return pos;
 }
 
-static noinline int do_cmd_buffer(uint32_t *data, int count,
+static noinline int do_cmd_buffer_impl(uint32_t *data, int count,
     int *cycles_sum, int *cycles_last)
 {
   int cmd, pos;
@@ -707,6 +722,14 @@ static noinline int do_cmd_buffer(uint32_t *data, int count,
     if (gpu.frameskip.active && (gpu.frameskip.allow || ((GETLE32(&data[pos]) >> 24) & 0xf0) == 0xe0))
       pos += do_cmd_list_skip(data + pos, count - pos, &cmd);
     else {
+      extern int gx2_r_enabled;
+      if (gx2_r_enabled > 0) {
+      extern void wiiu_gx2w_poll(void);
+      wiiu_gx2w_poll();
+      OSTime _gc0 = OSGetSystemTime();
+      pos += do_cmd_list(data + pos, count - pos, cycles_sum, cycles_last, &cmd);
+      wiiu_gcmd_ticks += (unsigned long long)(OSGetSystemTime() - _gc0);
+      } else
       pos += do_cmd_list(data + pos, count - pos, cycles_sum, cycles_last, &cmd);
       vram_dirty = 1;
     }
@@ -728,11 +751,39 @@ static noinline int do_cmd_buffer(uint32_t *data, int count,
   return count - pos;
 }
 
+static noinline int do_cmd_buffer(uint32_t *data, int count,
+    int *cycles_sum, int *cycles_last)
+{
+#ifdef __WIIU__
+  extern unsigned long long wiiu_gpu_us;
+  extern ws_phset wiiu_ph;
+  OSTime _t0 = OSGetSystemTime();
+  int _pv = wiiu_ph.cur;
+  ws_ph_switch(&wiiu_ph, WS_PH_GPU, (unsigned long long)_t0);
+  int r = do_cmd_buffer_impl(data, count, cycles_sum, cycles_last);
+  OSTime _t1 = OSGetSystemTime();
+  wiiu_gpu_us += (unsigned long long)(_t1 - _t0);
+  ws_ph_switch(&wiiu_ph, _pv, (unsigned long long)_t1);
+  return r;
+#else
+  return do_cmd_buffer_impl(data, count, cycles_sum, cycles_last);
+#endif
+}
+
 static noinline void flush_cmd_buffer(void)
 {
   int cycles_last = 0;
   int dummy = 0, left;
+#ifdef __WIIU__
+  extern unsigned int wiiu_flush_n;
+  extern unsigned long long wiiu_flush_us;
+  OSTime _ft0 = OSGetSystemTime();
+#endif
   left = do_cmd_buffer(gpu.cmd_buffer, gpu.cmd_len, &dummy, &cycles_last);
+#ifdef __WIIU__
+  wiiu_flush_n++;
+  wiiu_flush_us += (unsigned long long)(OSGetSystemTime() - _ft0);
+#endif
   if (left > 0)
     memmove(gpu.cmd_buffer, gpu.cmd_buffer + gpu.cmd_len - left, left * 4);
   if (left != gpu.cmd_len) {
@@ -871,8 +922,17 @@ uint32_t LIB_GPUreadStatus(void)
 {
   uint32_t ret;
 
+#ifdef __WIIU__
+  extern unsigned int wiiu_gpurd_n, wiiu_gpurd_flush_n;
+  wiiu_gpurd_n++;
+#endif
   if (unlikely(gpu.cmd_len > 0))
+  {
+#ifdef __WIIU__
+    wiiu_gpurd_flush_n++;
+#endif
     flush_cmd_buffer();
+  }
 
   ret = gpu.status;
 

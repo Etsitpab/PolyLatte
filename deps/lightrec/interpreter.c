@@ -1218,6 +1218,22 @@ static u32 lightrec_emulate_block_list(struct lightrec_state *state,
 
 u32 lightrec_emulate_block(struct lightrec_state *state, struct block *block, u32 pc)
 {
+#if defined(__WIIU__)
+	{
+		extern u32 wiiu_lightrec_card_bioscall(u32);
+		u32 v = pc & 0x1fffff;
+
+		if (v == 0xa0 || v == 0xb0 || v == 0xc0) {
+			extern unsigned int wiiu_biosvec;
+			wiiu_biosvec++;
+		}
+		if (v == 0xa0 || v == 0xb0) {
+			u32 npc = wiiu_lightrec_card_bioscall(pc);
+			if (npc)
+				return npc;
+		}
+	}
+#endif
 	u32 offset = (kunseg(pc) - kunseg(block->pc)) >> 2;
 
 	if (offset < block->nb_ops)

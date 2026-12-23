@@ -31,8 +31,8 @@
 // *** FOR WORKS ON PADS AND MEMORY CARDS *****
 
 static unsigned char buf[256];
-static unsigned char cardh1[4] = { 0xff, 0x08, 0x5a, 0x5d };
-static unsigned char cardh2[4] = { 0xff, 0x08, 0x5a, 0x5d };
+static unsigned char cardh1[4] = { 0xff, 0x00, 0x5a, 0x5d };
+static unsigned char cardh2[4] = { 0xff, 0x00, 0x5a, 0x5d };
 
 // Transfer Ready and the Buffer is Empty
 // static unsigned short StatReg = 0x002b;
@@ -46,6 +46,12 @@ static unsigned int parp;
 static unsigned int mcdst, rdwr;
 static unsigned char adrH, adrL;
 static unsigned int padst;
+#ifdef __WIIU__
+unsigned int sio_mcdst(void) { return mcdst; }
+unsigned int sio_padst(void) { return padst; }
+unsigned int sio_parp(void) { return parp; }
+unsigned int sio_bufcount(void) { return bufcount; }
+#endif
 
 char mcd1Written = 0;
 char mcd2Written = 0;
@@ -64,10 +70,94 @@ char McdDisable[2];
 // clk cycle byte
 // 4us * 8bits = (PSXCLK / 1000000) * 32; (linuzappz)
 // TODO: add SioModePrescaler and BaudReg
+#ifdef __WIIU__
+int wiiu_sio_cycles = 1258;
+int wiiu_sio_cycles_pad = 535;
+#define SIO_CYCLES		(mcdst ? wiiu_sio_cycles : wiiu_sio_cycles_pad)
+#else
 #define SIO_CYCLES		535
+#endif
 
-void sioWrite8(unsigned char value) {
+#ifdef __WIIU__
+unsigned long wiiu_sio_w8, wiiu_sio_r8, wiiu_sio_irq;
+unsigned long wiiu_sio_merged, wiiu_sio_skipped;
+u8 wiiu_sio_lastw[64]; int wiiu_sio_lastw_i;
+u16 wiiu_sio_lastctrl[64];
+unsigned short wiiu_sio_ctrlw[32]; int wiiu_sio_ctrlw_i;
+extern void wiiu_mcd_sel_log(unsigned char sel, int slot, unsigned char flag);
+extern int wiiu_mcd_trace;
+static unsigned char sio_last_sent;
+static int sio_card_tx;
+
+#define SIO_RXQ_MASK 0x1ffu
+static unsigned char sio_rxq[SIO_RXQ_MASK + 1];
+static unsigned int sio_rxq_w, sio_rxq_r;
+#define sio_rxq_reset() do { sio_rxq_w = sio_rxq_r = 0; } while (0)
+
+int sio_card_rx_pending(void) { return mcdst != 0 && sio_rxq_r != sio_rxq_w; }
+
+static unsigned char crec_w[150]; static int crec_wn;
+static unsigned char crec_r[150]; static int crec_rn;
+static void crec_reset(void) { crec_wn = crec_rn = 0; }
+
+#define EVN 192
+static char          ev_t[EVN];
+static unsigned short ev_v[EVN];
+static unsigned int  ev_w;
+static void ev_add(char t, unsigned short v) { ev_t[ev_w % EVN] = t; ev_v[ev_w % EVN] = v; ev_w++; }
+void sio_ev_add(char t, unsigned short v) { ev_add(t, v); }
+static void ev_dump(void) {
+	unsigned int i, start = (ev_w > 96) ? ev_w - 96 : 0;
+	SysPrintf("[ev] ");
+	for (i = start; i < ev_w; i++) {
+		char t = ev_t[i % EVN]; unsigned short v = ev_v[i % EVN];
+		if (t == 'I' || t == 'i') SysPrintf("%c ", t);
+		else SysPrintf("%c%04x ", t, v);
+	}
+	SysPrintf("\n");
+}
+void wiiu_sio_ev_dump(void) { ev_dump(); }
+static void crec_dump_aborted_write(void) {
+	if (crec_wn == 0 || rdwr != 2) return;
+	SysPrintf("[wabrt] wn=%d rn=%d rdwr=%d parp=%u bc=%u wh=%02x%02x%02x%02x wt=%02x%02x%02x%02x\n",
+		crec_wn, crec_rn, rdwr, parp, bufcount,
+		crec_w[0], crec_w[1], crec_w[2], crec_w[3],
+		crec_w[crec_wn>4?crec_wn-4:0], crec_w[crec_wn>3?crec_wn-3:0],
+		crec_w[crec_wn>2?crec_wn-2:0], crec_w[crec_wn>1?crec_wn-1:0]);
+}
+static void crec_dump(int why) {
+	int i;
+	SysPrintf("[card-%s] w:", why ? "done" : "abort");
+	for (i = 0; i < crec_wn && i < 24; i++) SysPrintf("%02x", crec_w[i]);
+	SysPrintf("  r:");
+	for (i = 0; i < crec_rn && i < 24; i++) SysPrintf("%02x", crec_r[i]);
+	SysPrintf("  wn=%d rn=%d rdwr=%d\n", crec_wn, crec_rn, rdwr);
+	SysPrintf("[kstate] cnt72f0=%02x act75c0=%08x buf75c4=%08x st75c8=%08x chk75cc=%08x h75d0=%08x\n",
+		psxMu8(0x72f0), psxMu32(0x75c0), psxMu32(0x75c4),
+		psxMu32(0x75c8), psxMu32(0x75cc), psxMu32(0x75d0));
+	SysPrintf("[kstat] 7560:");
+	for (i = 0; i < 32; i++) SysPrintf(" %02x", psxMu8(0x7560 + i));
+	SysPrintf("\n[kstat] 72e0:");
+	for (i = 0; i < 32; i++) SysPrintf(" %02x", psxMu8(0x72e0 + i));
+	SysPrintf("\n[kstat] A6C10=%08x B4E30=%08x B4E38=%08x istat=%04x imask=%04x\n",
+		psxMu32(0xA6C10), psxMu32(0xB4E30), psxMu32(0xB4E38),
+		psxHu32(0x1070) & 0xffff, psxHu32(0x1074) & 0xffff);
+	ev_dump();
+}
+#endif
+static void sioWrite8_xfer(unsigned char value) {
 	int more_data = 0;
+#ifdef __WIIU__
+	wiiu_sio_w8++;
+	sio_last_sent = value;
+	{ int i = wiiu_sio_lastw_i & 63; wiiu_sio_lastw[i] = value; wiiu_sio_lastctrl[i] = CtrlReg; wiiu_sio_lastw_i++; }
+	ev_add('W', value);
+	if (mcdst && value == 0x01) ev_add('P', value);
+	if (mcdst && wiiu_mcd_trace) {
+		extern void wiiu_mcd_wr_log(int m, unsigned char v);
+		wiiu_mcd_wr_log(mcdst, value);
+	}
+#endif
 #ifdef PAD_LOG
 	PAD_LOG("sio write8 %x\n", value);
 #endif
@@ -128,6 +218,12 @@ void sioWrite8(unsigned char value) {
 			set_event(PSXINT_SIO, SIO_CYCLES);
 			if (rdwr) { parp++; return; }
 			parp = 1;
+#ifdef __WIIU__
+			{
+				extern void wiiu_mcd_cmd_log(unsigned char);
+				wiiu_mcd_cmd_log(value);
+			}
+#endif
 			switch (value) {
 				case 0x52: rdwr = 1; break;
 				case 0x57: rdwr = 2; break;
@@ -162,11 +258,9 @@ void sioWrite8(unsigned char value) {
 					switch (CtrlReg & 0x2002) {
 						case 0x0002:
 							memcpy(&buf[4], Mcd1Data + (adrL | (adrH << 8)) * 128, 128);
-							mcd1Written = 1;
 							break;
 						case 0x2002:
 							memcpy(&buf[4], Mcd2Data + (adrL | (adrH << 8)) * 128, 128);
-							mcd2Written = 1;
 							break;
 					}
 					{
@@ -178,6 +272,14 @@ void sioWrite8(unsigned char value) {
 					}
 					buf[133] = 0x47;
 					bufcount = 133;
+#ifdef __WIIU__
+					{
+						extern void wiiu_mcd_read_log(int slot, int sector,
+							unsigned char d0, unsigned char d1, unsigned char chk);
+						wiiu_mcd_read_log((CtrlReg & 0x2000) ? 2 : 1,
+							(adrH << 8) | adrL, buf[4], buf[5], buf[132]);
+					}
+#endif
 					break;
 				case 2: // write
 					buf[0] = adrL;
@@ -194,6 +296,9 @@ void sioWrite8(unsigned char value) {
 			parp++;
 			if ((rdwr == 1 && parp == 132) ||
 			    (rdwr == 2 && parp == 129)) {
+#ifdef __WIIU__
+				{ extern void wiiu_mcd_flagclr_log(int,int,unsigned int); wiiu_mcd_flagclr_log((CtrlReg&0x2000)?2:1,rdwr,parp); }
+#endif
 				// clear "new card" flags
 				if (CtrlReg & 0x2000)
 					cardh2[1] &= ~8;
@@ -207,6 +312,10 @@ void sioWrite8(unsigned char value) {
 			return;
 	}
 
+#ifdef __WIIU__
+	if (value >= 0x80)
+		wiiu_mcd_sel_log(value, (CtrlReg & 0x2000) ? 2 : 1, 0);
+#endif
 	switch (value) {
 		case 0x01: // start pad
 		case 0x02: // start pad
@@ -295,15 +404,34 @@ void sioWrite8(unsigned char value) {
 					goto no_device;
 				memcpy(buf, cardh1, 4);
 			}
+#ifdef __WIIU__
+			{
+				extern void wiiu_mcd_sel_log(unsigned char sel, int slot,
+							     unsigned char f);
+				wiiu_mcd_sel_log(value, (CtrlReg & 0x2000) ? 2 : 1,
+						 buf[1]);
+			}
+#endif
 			StatReg |= RX_RDY;
 			parp = 0;
 			bufcount = 3;
 			mcdst = 1;
 			rdwr = 0;
+#ifdef __WIIU__
+			if (wiiu_mcd_trace) crec_dump_aborted_write();
+			sio_rxq_reset();
+			crec_reset();
+#endif
 			set_event(PSXINT_SIO, SIO_CYCLES);
 			return;
 		default:
 		no_device:
+#ifdef __WIIU__
+			if (value >= 0x81 && value <= 0x84) {
+				extern void wiiu_mcd_nodev_log(int slot);
+				wiiu_mcd_nodev_log((CtrlReg & 0x2000) ? 2 : 1);
+			}
+#endif
 			StatReg |= RX_RDY;
 			buf[0] = 0xff;
 			parp = 0;
@@ -312,26 +440,103 @@ void sioWrite8(unsigned char value) {
 	}
 }
 
+void sioWrite8(unsigned char value) {
+	sioWrite8_xfer(value);
+#ifdef __WIIU__
+	if (mcdst) {
+		sio_rxq[sio_rxq_w & SIO_RXQ_MASK] = buf[parp], sio_rxq_w++;
+		if (crec_wn < 140) crec_w[crec_wn++] = value;
+		if (wiiu_mcd_trace)
+			SysPrintf("[wxpc] pc=%08x mcdst=%d parp=%u w=%02x resp=%02x qw=%u\n",
+				  psxRegs.pc, mcdst, parp, value, buf[parp], sio_rxq_w);
+	}
+#endif
+}
+
 void sioWriteCtrl16(unsigned short value) {
+#ifdef __WIIU__
+	if (wiiu_sio_ctrlw_i < 32) wiiu_sio_ctrlw[wiiu_sio_ctrlw_i++] = value;
+	{ extern void wiiu_sio_reg_log(int,int,unsigned int); wiiu_sio_reg_log(0x104a,1,value); }
+	ev_add('C', value);
+#endif
 	CtrlReg = value & ~RESET_ERR;
 	if (value & RESET_ERR) StatReg &= ~IRQ;
+#ifdef __WIIU__
+	if ((value & RESET_ERR) && mcdst && wiiu_mcd_trace)
+		SysPrintf("[irqack] mcdst=%d parp=%u stat=%04x\n",
+			  mcdst, parp, StatReg);
+#endif
 	if ((CtrlReg & SIO_RESET) || !(CtrlReg & DTR)) {
+#ifdef __WIIU__
+		ev_add('D', value);
+		if (wiiu_mcd_trace && mcdst) {
+			extern u32 event_cycles[];
+			s32 rem = (s32)(event_cycles[PSXINT_SIO] - psxRegs.cycle);
+			SysPrintf("[desync] pend=%d cyc=%u evc=%u int=%08lx istat=%04x imask=%04x stat=%04x\n",
+				  rem, psxRegs.cycle, event_cycles[PSXINT_SIO],
+				  (unsigned long)psxRegs.interrupt,
+				  psxHu32(0x1070) & 0xffff, psxHu32(0x1074) & 0xffff, StatReg);
+			crec_dump(0);
+		}
+#endif
 		padst = 0; mcdst = 0; parp = 0;
 		StatReg = TX_RDY | TX_EMPTY;
-		psxRegs.interrupt &= ~(1 << PSXINT_SIO);
+#ifdef __WIIU__
+		sio_rxq_reset();
+		psxHu32ref(0x1070) &= ~SWAPu32(0x80);
+#endif
+		clear_event(PSXINT_SIO);
 	}
 }
 
 unsigned char sioRead8() {
 	unsigned char ret = 0;
 
+#ifdef __WIIU__
+	wiiu_sio_r8++;
+#endif
 	if ((StatReg & RX_RDY)/* && (CtrlReg & RX_PERM)*/) {
 //		StatReg &= ~RX_OVERRUN;
+#ifdef __WIIU__
+		if (mcdst && sio_rxq_r != sio_rxq_w)
+			ret = sio_rxq[sio_rxq_r & SIO_RXQ_MASK], sio_rxq_r++;
+		else {
+			ret = buf[parp];
+			if (mcdst && wiiu_mcd_trace) {
+				extern void wiiu_mcd_underrun_log(int m, unsigned int p, unsigned char v);
+				wiiu_mcd_underrun_log(mcdst, parp, ret);
+			}
+		}
+#else
 		ret = buf[parp];
+#endif
+#ifdef __WIIU__
+		if (mcdst && crec_rn < 140) crec_r[crec_rn++] = ret;
+		if (mcdst && wiiu_mcd_trace)
+			SysPrintf("[rxpc] pc=%08x mcdst=%d parp=%u r=%02x qr=%u qw=%u\n",
+				  psxRegs.pc, mcdst, parp, ret, sio_rxq_r, sio_rxq_w);
+		if (mcdst || (sio_last_sent >= 0x81 && sio_last_sent <= 0x84)) {
+			extern void wiiu_mcd_tx_log(int m, int p, unsigned char s, unsigned char r);
+			wiiu_mcd_tx_log(mcdst, parp, sio_last_sent, ret);
+		}
+#endif
 		if (parp == bufcount) {
 			StatReg &= ~RX_RDY;		// Receive is not Ready now
 			if (mcdst == 5) {
 				mcdst = 0;
+#ifdef __WIIU__
+				{ extern void wiiu_mcd_wdone_log(int,unsigned int,unsigned int); wiiu_mcd_wdone_log(rdwr,parp,bufcount); }
+				if (wiiu_mcd_trace && rdwr == 1) {
+					int i;
+					SysPrintf("[rdiff] sec=%02x%02x consumed=%d staged=%d chk=%02x st=%02x\n",
+						adrH, adrL, crec_rn, bufcount, buf[132], buf[133]);
+					SysPrintf("[rstream] head:");
+					for (i = 0; i < crec_rn && i < 10; i++) SysPrintf("%02x", crec_r[i]);
+					SysPrintf(" tail:");
+					for (i = (crec_rn > 8 ? crec_rn - 8 : 0); i < crec_rn; i++) SysPrintf("%02x", crec_r[i]);
+					SysPrintf("\n");
+				}
+#endif
 				if (rdwr == 2) {
 					switch (CtrlReg & 0x2002) {
 						case 0x0002:
@@ -356,6 +561,9 @@ unsigned char sioRead8() {
 #ifdef PAD_LOG
 	PAD_LOG("sio read8 ;ret = %x\n", ret);
 #endif
+#ifdef __WIIU__
+	ev_add('R', ret);
+#endif
 	return ret;
 }
 
@@ -370,13 +578,37 @@ void netError() {
 }
 
 void sioInterrupt() {
+#ifdef __WIIU__
+	wiiu_sio_irq++;
+#endif
 #ifdef PAD_LOG
 	PAD_LOG("Sio Interrupt (CP0.Status = %x)\n", psxRegs.CP0.n.Status);
 #endif
 //	SysPrintf("Sio Interrupt\n");
 	if (!(StatReg & IRQ)) {
+#ifdef __WIIU__
+		if (psxHu32(0x1070) & 0x80) wiiu_sio_merged++;
+		ev_add((psxHu32(0x1070) & 0x80) ? 'M' : 'I', 0);
+		if (wiiu_mcd_trace) {
+			s32 d = (s32)(psxRegs.cycle - psxRegs.intCycle[PSXINT_SIO].sCycle)
+			      - (s32)psxRegs.intCycle[PSXINT_SIO].cycle;
+			SysPrintf("[irqdt] mcdst=%d parp=%u sched=%u actual=%u over=%d\n",
+				  mcdst, parp,
+				  psxRegs.intCycle[PSXINT_SIO].cycle,
+				  (u32)(psxRegs.cycle - psxRegs.intCycle[PSXINT_SIO].sCycle),
+				  d);
+		}
+#endif
 		StatReg |= IRQ;
 		psxHu32ref(0x1070) |= SWAPu32(0x80);
+#ifdef __WIIU__
+	} else {
+		ev_add('i', 0);
+		wiiu_sio_skipped++;
+		if (mcdst && wiiu_mcd_trace)
+			SysPrintf("[irqskip] mcdst=%d parp=%u istat=%04x\n",
+				  mcdst, parp, psxHu32(0x1070));
+#endif
 	}
 }
 
@@ -392,12 +624,10 @@ int LoadMcd(int mcd, fileBrowser_file *savepath) {
 	if(mcd == 1) {
 	  sprintf((char*)saveFile.name,"%s/%s.mcd",savepath->name,CdromId);
 	  data = &Mcd1Data[0];
-	  cardh1[1] |= 8; // mark as new
   }
 	if (mcd == 2) {
-  	sprintf((char*)saveFile.name,"%s/slot2.mcd",savepath->name);
+  	sprintf((char*)saveFile.name,"%s/%s_2.mcd",savepath->name,CdromId);
   	data = &Mcd2Data[0];
-	cardh2[1] |= 8;
 	}
 
 	if(saveFile_readFile(&saveFile, &temp, 4) == 4) {  //file exists
@@ -449,7 +679,7 @@ int SaveMcd(int mcd, fileBrowser_file *savepath) {
 	  data = &Mcd1Data[0];
   }
 	if (mcd == 2) {
-  	sprintf((char*)saveFile.name,"%s/slot2.mcd",savepath->name);
+  	sprintf((char*)saveFile.name,"%s/%s_2.mcd",savepath->name,CdromId);
   	data = &Mcd2Data[0];
 	}
 
@@ -466,11 +696,7 @@ int SaveMcds(fileBrowser_file *mcd1, fileBrowser_file *mcd2) {
   return 0;
 }
 
-bool CreateMcd(int slot, fileBrowser_file *mcd) {
-	char *cardData;
-	if (slot == 1) cardData = Mcd1Data;
-	else /*(slot == 2)*/ cardData = Mcd2Data;
-
+void sio_format_card(char *cardData) {
 	int i=0, j=0, curPos =0;
 
 	// setup header
@@ -489,9 +715,45 @@ bool CreateMcd(int slot, fileBrowser_file *mcd) {
 		cardData[curPos++] = 0xA0;
 	}
 
-	//blank out the rest
-	for(i = curPos; i < MCD_SIZE; i++)
+	for(i=0;i<20;i++) {
+		cardData[curPos++] = 0xFF;
+		cardData[curPos++] = 0xFF;
+		cardData[curPos++] = 0xFF;
+		cardData[curPos++] = 0xFF;
+		for(j=0;j<4;j++)
+		  cardData[curPos++] = 0;
+		cardData[curPos++] = 0xFF;
+		cardData[curPos++] = 0xFF;
+		for(j=0;j<117;j++)
+		  cardData[curPos++] = 0;
+		cardData[curPos++] = 0x00;
+	}
+
+	for(i=36;i<63;i++)
+	  for(j=0;j<128;j++)
+	    cardData[i*128 + j] = 0xFF;
+
+	cardData[63*128 + 0] = 'M';
+	cardData[63*128 + 1] = 'C';
+	for(i=2;i<127;i++)
+	  cardData[63*128 + i] = 0;
+	cardData[63*128 + 127] = 0x0E;
+
+	for(i = 64*128; i < MCD_SIZE; i++)
 	  cardData[i] = 0;
+}
+
+void sio_format_all_cards(void) {
+	sio_format_card(Mcd1Data);
+	sio_format_card(Mcd2Data);
+}
+
+bool CreateMcd(int slot, fileBrowser_file *mcd) {
+	char *cardData;
+	if (slot == 1) cardData = Mcd1Data;
+	else /*(slot == 2)*/ cardData = Mcd2Data;
+
+	sio_format_card(cardData);
 	if(saveFile_writeFile(mcd, cardData, MCD_SIZE)==MCD_SIZE)
 	  return 1;
 	return 0;

@@ -26,7 +26,9 @@
 #include "misc.h"
 #include "ppf.h"
 #include "psxdma.h"
+#ifndef __WIIU__
 #include <ogc/lwp_watchdog.h>
+#endif
 #include "Gamecube/DEBUG.h"
 /* logging */
 #if 0
@@ -97,7 +99,7 @@ static struct {
 	unsigned char CurFile, CurChannel;
 	int FilterFile, FilterChannel;
 	unsigned char LocL[8];
-	int unused4;
+	u32 LastPauseCycles;
 
 	xa_decode_t Xa;
 
@@ -128,6 +130,17 @@ static struct {
 //static unsigned char *pTransfer;
 static s16 read_buf[CD_FRAMESIZE_RAW / 2];
 static bool isShellopen;
+#if defined(__WIIU__)
+u8 wiiu_cdr_last_setloc[4];
+int wiiu_cdr_seek_armed;
+unsigned int wiiu_cdr_hits, wiiu_cdread_hits, wiiu_cdread_noirq, wiiu_cdr0_reads;
+unsigned int wiiu_cd_r2reads, wiiu_cd_r2_empty, wiiu_cd_req_busy,
+	wiiu_cd_dma3_n, wiiu_cd_dma3_last;
+unsigned int wiiu_cd_ring[32], wiiu_cd_ring_i;
+unsigned int wiiu_cd_cdrdma_set, wiiu_cd_cdrdma_fire, wiiu_cd_cdrdma_ovr,
+	wiiu_cd_cdrdma_skip;
+void wiiu_cdr_dump(const char *tag);
+#endif
 extern char fastLoad; // variable for see if game has reduce load time
 
 /* CD-ROM magic numbers */
@@ -346,7 +359,7 @@ static void sec2msf(unsigned int s, u8 *msf) {
 
 #define StopReading() { \
 	cdr.Reading = 0; \
-	psxRegs.interrupt &= ~(1 << PSXINT_CDREAD); \
+	clear_event(PSXINT_CDREAD); \
 }
 
 #define StopCdda() { \
@@ -381,12 +394,32 @@ static void setIrq(u8 irq, int log_cmd)
 	cdr.IrqStat = irq;
 	if ((old ^ new_) & new_)
 		psxHu32ref(0x1070) |= SWAP32((u32)0x4);
+#ifdef __WIIU__
+	else if (new_ && !(psxHu32(0x1070) & 0x4))
+		SysPrintf("[setirq-lost] irq=%02x irqstat=%02x mask=%02x istat=%04x pc=%08x\n",
+			  irq, cdr.IrqStat, cdr.IrqMask, psxHu32(0x1070), psxRegs.pc);
+	{
+		static int wiiu_setirq_n;
+		if (++wiiu_setirq_n > 500)
+			SysPrintf("[cirq] set=%02x lc=%03x istat=%04x pc=%08x\n",
+				  irq, log_cmd, psxHu32(0x1070) & 0xffff, psxRegs.pc);
+	}
+#endif
 }
 
 // timing used in this function was taken from tests on real hardware
 // (yes it's slow, but you probably don't want to modify it)
 void cdrLidSeekInterrupt(void)
 {
+#ifdef __WIIU__
+	{
+		static unsigned lid_n;
+		if (++lid_n < 60 || (lid_n % 500) == 0)
+			SysPrintf("[lid] #%u st=%d statp=%02x sh=%d cyc=%u pc=%08x\n",
+				  lid_n, cdr.DriveState, cdr.StatP, isShellopen,
+				  psxRegs.cycle, psxRegs.pc);
+	}
+#endif
 	switch (cdr.DriveState) {
 	default:
 	    #ifdef DISP_DEBUG
@@ -438,7 +471,7 @@ void cdrLidSeekInterrupt(void)
 			cdr.Result[0] = cdr.StatP | STATUS_SEEKERROR;
 			cdr.Result[1] = ERROR_SHELLOPEN;
 			if (cdr.CmdInProgress) {
-				psxRegs.interrupt &= ~(1 << PSXINT_CDR);
+				clear_event(PSXINT_CDR);
 				cdr.CmdInProgress = 0;
 				cdr.Result[0] = cdr.StatP | STATUS_ERROR;
 				cdr.Result[1] = ERROR_NOTREADY;
@@ -772,12 +805,19 @@ static int msfiEq(const u8 *a, const u8 *b)
 
 void cdrPlayReadInterrupt(void)
 {
+#if defined(__WIIU__)
+	wiiu_cdread_hits++;
+#endif
 	cdr.LastReadSeekCycles = psxRegs.cycle;
 
 	if (cdr.Reading) {
 		cdrReadInterrupt();
 		return;
 	}
+#if defined(__WIIU__)
+	SysPrintf("[cdr] playreadint NOTREADING st=%02x sect=%02x:%02x:%02x\n",
+		cdr.StatP, cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2]);
+#endif
 
 	if (!cdr.Play) return;
 
@@ -862,22 +902,43 @@ void cdrInterrupt(void) {
 	u8 DriveStateOld;
 	u16 Cmd;
 	int i;
+#ifdef __WIIU__
+	static int cdr_irqstat_stuck;
+	wiiu_cdr_hits++;
+#endif
 
 	if (cdr.IrqStat) {
 		CDR_LOG_I("cmd %02x with irqstat %x\n",
 			cdr.CmdInProgress, cdr.IrqStat);
+#ifdef __WIIU__
+		if (++cdr_irqstat_stuck == 64 || (cdr_irqstat_stuck & 0x3ff) == 0)
+			wiiu_cdr_dump("stuck");
+		if (cdr_irqstat_stuck >= 4096) {
+			wiiu_cdr_dump("recover");
+			cdr.IrqStat = 0;
+			cdr_irqstat_stuck = 0;
+		} else {
+			return;
+		}
+#else
 		return;
+#endif
 	}
+#ifdef __WIIU__
+	else
+		cdr_irqstat_stuck = 0;
+#endif
 	if (cdr.Irq1Pending) {
+		unsigned char res = cdr.Irq1Pending;
 		// hand out the "newest" sector, according to nocash
 		cdrUpdateTransferBuf(CDR_getBuffer());
 		CDR_LOG_I("%x:%02x:%02x loaded on ack, cmd=%02x res=%02x\n",
 			cdr.Transfer[0], cdr.Transfer[1], cdr.Transfer[2],
 			cdr.CmdInProgress, cdr.Irq1Pending);
 		SetResultSize(1);
-		cdr.Result[0] = cdr.Irq1Pending;
+		cdr.Result[0] = res;
 		cdr.Irq1Pending = 0;
-		setIrq((cdr.Irq1Pending & STATUS_ERROR) ? DiskError : DataReady, 0x1003);
+		setIrq((res & STATUS_ERROR) ? DiskError : DataReady, 0x1003);
 		return;
 	}
 
@@ -913,7 +974,7 @@ void cdrInterrupt(void) {
 			// STATUS_ROTATING, so give up trying to emulate the startup seq
 			cdr.DriveState = DRIVESTATE_STANDBY;
 			cdr.StatP &= ~STATUS_SEEK;
-			psxRegs.interrupt &= ~(1 << PSXINT_CDRLID);
+			clear_event(PSXINT_CDRLID);
 			break;
 		}
 		// fallthrough
@@ -921,6 +982,12 @@ void cdrInterrupt(void) {
 	case DRIVESTATE_RESCAN_CD:
 		// no disk or busy with the initial scan, allowed cmds are limited
 		not_ready = CMD_WHILE_NOT_READY;
+		break;
+	case DRIVESTATE_PAUSED:
+		if ((u32)(psxRegs.cycle - cdr.LastPauseCycles) > 100000u) {
+			SetPlaySeekRead(cdr.StatP, 0);
+			cdr.Result[0] = cdr.StatP;
+		}
 		break;
 	}
 
@@ -1092,6 +1159,14 @@ void cdrInterrupt(void) {
 			break;
 
 		case CdlPause:
+			if (cdr.DriveState == DRIVESTATE_SEEK) {
+				// According to Duckstation this fails, but the
+				// exact conditions and effects are not clear.
+				// Moto Racer World Tour seems to rely on this.
+				// For now assume pause works anyway, just errors out.
+				error = ERROR_NOTREADY;
+				goto set_error;
+			}
 			if (cdr.AdpcmActive) {
 				cdr.AdpcmActive = 0;
 				cdr.Xa.nsamples = 0;
@@ -1130,17 +1205,10 @@ void cdrInterrupt(void) {
 				// a hack to try to avoid weird cmd vs irq1 races causing games to retry
 				second_resp_time += (cdr.RetryDetected & 15) * 100001;
 			}
-			SetPlaySeekRead(cdr.StatP, 0);
 			DriveStateOld = cdr.DriveState;
 			cdr.DriveState = DRIVESTATE_PAUSED;
-			if (DriveStateOld == DRIVESTATE_SEEK) {
-				// According to Duckstation this fails, but the
-				// exact conditions and effects are not clear.
-				// Moto Racer World Tour seems to rely on this.
-				// For now assume pause works anyway, just errors out.
-				error = ERROR_NOTREADY;
-				goto set_error;
-			}
+			if (DriveStateOld != DRIVESTATE_PAUSED)
+				cdr.LastPauseCycles = psxRegs.cycle;
 			break;
 
 		case CdlPause + CMD_PART2:
@@ -1407,6 +1475,10 @@ void cdrInterrupt(void) {
 				seekTime = cdrSeekTime(cdr.SetSector);
 				*((u32*)cdr.SetSectorPlay) = *((u32*)cdr.SetSector);
 				cdr.SetlocPending = 0;
+#if defined(__WIIU__)
+				*((u32*)wiiu_cdr_last_setloc) = *((u32*)cdr.SetSector);
+				wiiu_cdr_seek_armed = 1;
+#endif
 			}
 			cdr.Reading = 1;
 			cdr.FileChannelSelected = 0;
@@ -1491,6 +1563,9 @@ static void cdrReadInterruptSetResult(unsigned char result)
 		cdr.Irq1Pending = result;
 		// F1 2000 timing hack :(
 		psxRegs.intCycle[PSXINT_CDREAD].sCycle += cdReadTime / 10;
+		set_event_raw_abs(PSXINT_CDREAD,
+			psxRegs.intCycle[PSXINT_CDREAD].sCycle
+			+ psxRegs.intCycle[PSXINT_CDREAD].cycle);
 		return;
 	}
 	SetResultSize(1);
@@ -1540,10 +1615,33 @@ static void cdrReadInterrupt(void)
 	if (buf == NULL)
 		read_ok = 0;
 
+#if defined(__WIIU__)
+	{
+		static int cdrread_n;
+		if (++cdrread_n <= 100 || (cdrread_n & 0x3ff) == 0)
+			SysPrintf("[cdr] readint sector=%02x:%02x:%02x ok=%d n=%d\n",
+				  cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2],
+				  read_ok, cdrread_n);
+		if (wiiu_cdr_seek_armed) {
+			wiiu_cdr_seek_armed = 0;
+			SysPrintf("[cdr] seekdone tgt=%02x:%02x:%02x got=%02x:%02x:%02x ok=%d\n",
+				  wiiu_cdr_last_setloc[0], wiiu_cdr_last_setloc[1],
+				  wiiu_cdr_last_setloc[2],
+				  cdr.SetSectorPlay[0], cdr.SetSectorPlay[1],
+				  cdr.SetSectorPlay[2], read_ok);
+		}
+	}
+#endif
+
 	if (!read_ok) {
+#if defined(__WIIU__)
+		SysPrintf("[cdr] CHAINBREAK readfail sect=%02x:%02x:%02x st=%02x\n",
+			cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2], cdr.StatP);
+#endif
 		CDR_LOG_I("cdrReadInterrupt() Log: err\n");
 		cdrReadInterruptSetResult(cdr.StatP | STATUS_ERROR);
 		cdr.DriveState = DRIVESTATE_PAUSED; // ?
+		StopReading();
 		return;
 	}
 	//memcpy(cdr.LocL, buf, 8);
@@ -1598,6 +1696,16 @@ static void cdrReadInterrupt(void)
 
 	if (deliver_data)
 		cdrReadInterruptSetResult(cdr.StatP);
+#if defined(__WIIU__)
+	else {
+		static int wiiu_noirq_n;
+		wiiu_cdread_noirq++;
+		if (++wiiu_noirq_n > 150)
+			SysPrintf("[cdr] noirq-deliver sect=%02x:%02x:%02x m=%02x smode=%02x fch=%d/%d\n",
+				  cdr.SetSectorPlay[0], cdr.SetSectorPlay[1], cdr.SetSectorPlay[2],
+				  cdr.Mode, subhdr->mode, subhdr->file, subhdr->chan);
+	}
+#endif
 
 	msfiAdd(cdr.SetSectorPlay, 1);
 
@@ -1614,13 +1722,14 @@ cdrRead0:
 */
 
 unsigned char cdrRead0(void) {
-	cdr.Ctrl &= ~0x24;
+#ifdef __WIIU__
+	extern unsigned int wiiu_cdr0_reads;
+	wiiu_cdr0_reads++;
+#endif
+	cdr.Ctrl &= ~0x64;
 	cdr.Ctrl |= cdr.AdpcmActive << 2;
 	cdr.Ctrl |= cdr.ResultReady << 5;
-
-	//cdr.Ctrl &= ~0x40;
-	//if (cdr.FifoOffset != DATA_SIZE)
-	cdr.Ctrl |= 0x40; // data fifo not empty
+	cdr.Ctrl |= ((signed int)(cdr.FifoOffset - cdr.FifoSize) >> 31) & 0x40;
 
 	// What means the 0x10 and the 0x08 bits? I only saw it used by the bios
 	cdr.Ctrl |= 0x18;
@@ -1680,6 +1789,25 @@ void cdrWrite1(unsigned char rt) {
 	cdr.ResultReady = 0;
 	cdr.Ctrl |= 0x80;
 
+#if defined(__WIIU__)
+	{
+		static int cdrcmd_n;
+		if (++cdrcmd_n <= 300 || cdrcmd_n > 2500)
+			SysPrintf("[cdr] cmd=%02x paramc=%d p0=%02x p1=%02x p2=%02x irqstat=%02x ipend=%02x cip=%03x\n",
+				  rt, cdr.ParamC, cdr.Param[0], cdr.Param[1], cdr.Param[2],
+				  cdr.IrqStat, cdr.Irq1Pending, cdr.CmdInProgress);
+	}
+	{
+		static int wiiu_nop_streak;
+		if (rt == CdlNop) {
+			if (++wiiu_nop_streak == 512 || (wiiu_nop_streak & 0x7fff) == 0)
+				wiiu_cdr_dump("nop-stall");
+		} else {
+			wiiu_nop_streak = 0;
+		}
+	}
+#endif
+
 	if (!cdr.CmdInProgress) {
 		#ifdef DISP_DEBUG
 		//sprintf(txtbuffer, "cdrCmd1 %s \r\n", CmdName[rt]);
@@ -1700,6 +1828,18 @@ void cdrWrite1(unsigned char rt) {
 	else {
 		CDR_LOG_I("cmd while busy: %02x, prev %02x, busy %02x\n",
 			rt, cdr.Cmd, cdr.CmdInProgress);
+#if defined(__WIIU__)
+		{
+			static int wiiu_cmdprog_stall;
+			if (cdr.CmdInProgress >= 0x100) {
+				if (++wiiu_cmdprog_stall == 256 ||
+				    (wiiu_cmdprog_stall & 0x7fff) == 0)
+					wiiu_cdr_dump("cmdprog-stall");
+			} else {
+				wiiu_cmdprog_stall = 0;
+			}
+		}
+#endif
 		#ifdef DISP_DEBUG
 		sprintf(txtbuffer, "cdrCmd2 %s %s \r\n", CmdName[rt], CmdName[cdr.CmdInProgress < 0x100 ? cdr.CmdInProgress : cdr.CmdInProgress - CMD_PART2]);
 		DEBUG_print(txtbuffer, DBG_CDR2);
@@ -1715,10 +1855,18 @@ void cdrWrite1(unsigned char rt) {
 unsigned char cdrRead2(void) {
 	unsigned char ret = cdr.Transfer[0x920];
 
+#ifdef __WIIU__
+	extern unsigned int wiiu_cd_r2reads, wiiu_cd_r2_empty;
+	wiiu_cd_r2reads++;
+#endif
 	if (cdr.FifoOffset < cdr.FifoSize)
 		ret = cdr.Transfer[cdr.FifoOffset++];
-	else
+	else {
+#ifdef __WIIU__
+		wiiu_cd_r2_empty++;
+#endif
 		CDR_LOG_I("read empty fifo (%d)\n", cdr.FifoSize);
+	}
 
 	CDR_LOG_IO("cdr r2.dat: %02x\n", ret);
 	return ret;
@@ -1812,6 +1960,17 @@ void cdrWrite3(unsigned char rt) {
 	}
 
 	// test: Viewpoint
+#ifdef __WIIU__
+	{
+		extern unsigned int wiiu_cd_ring[32], wiiu_cd_ring_i;
+		wiiu_cd_ring[wiiu_cd_ring_i & 31] = (rt << 24) | (cdr.FifoOffset << 12) | cdr.FifoSize;
+		wiiu_cd_ring_i++;
+		if ((rt & 0x80) && cdr.FifoOffset < cdr.FifoSize) {
+			extern unsigned int wiiu_cd_req_busy;
+			wiiu_cd_req_busy++;
+		}
+	}
+#endif
 	if ((rt & 0x80) && cdr.FifoOffset < cdr.FifoSize) {
 		CDR_LOG("cdrom: FifoOffset(2) %d/%d\n", cdr.FifoOffset, cdr.FifoSize);
 	}
@@ -1851,6 +2010,17 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 			}
 
 			cdsize = (((bcr - 1) & 0xffff) + 1) * 4;
+#ifdef __WIIU__
+			{
+				extern unsigned int wiiu_cd_dma3_n, wiiu_cd_dma3_last;
+				extern unsigned int wiiu_cd_ring[32], wiiu_cd_ring_i;
+				wiiu_cd_dma3_n++;
+				wiiu_cd_dma3_last = (cdsize << 16) | cdr.FifoOffset;
+				wiiu_cd_ring[wiiu_cd_ring_i & 31] =
+					0xd0000000 | ((cdsize & 0xfff) << 12) | cdr.FifoOffset;
+				wiiu_cd_ring_i++;
+			}
+#endif
 
 			/*
 			GS CDX: Enhancement CD crash
@@ -1875,6 +2045,14 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 			psxCpu->Clear(madr, cdsize / 4);
 
 			cycles = (cdsize / 4) * 24;
+#ifdef __WIIU__
+			{
+				extern unsigned int wiiu_cd_cdrdma_set, wiiu_cd_cdrdma_ovr;
+				wiiu_cd_cdrdma_set++;
+				if (psxRegs.interrupt & (1 << PSXINT_CDRDMA))
+					wiiu_cd_cdrdma_ovr++;
+			}
+#endif
 			set_event(PSXINT_CDRDMA, cycles);
 
 			HW_DMA3_CHCR &= SWAPu32(~0x10000000);
@@ -1901,6 +2079,12 @@ void psxDma3(u32 madr, u32 bcr, u32 chcr) {
 
 void cdrDmaInterrupt(void)
 {
+#ifdef __WIIU__
+	extern unsigned int wiiu_cd_cdrdma_fire, wiiu_cd_cdrdma_skip;
+	wiiu_cd_cdrdma_fire++;
+	if (!(HW_DMA3_CHCR & SWAP32(0x01000000)))
+		wiiu_cd_cdrdma_skip++;
+#endif
 	if (HW_DMA3_CHCR & SWAP32(0x01000000))
 	{
 		HW_DMA3_CHCR &= SWAP32(~0x01000000);
@@ -1979,6 +2163,9 @@ int cdrFreeze(gzFile f, int Mode) {
 			if (!Config.Cdda)
 				CDR_play(cdr.SetSectorPlay);
 		}
+		if (cdr.Reading &&
+		    !(psxRegs.interrupt & (1u << PSXINT_CDREAD)))
+			CDRPLAYREAD_INT(cdReadTime, 1);
 		if (!cdr.Muted)
 			ll = cdr.AttenuatorLeftToLeft, lr = cdr.AttenuatorLeftToLeft,
 			rl = cdr.AttenuatorRightToLeft, rr = cdr.AttenuatorRightToRight;
@@ -1992,3 +2179,112 @@ void LidInterrupt(void) {
 	getCdInfo();
 	cdrLidSeekInterrupt();
 }
+
+#ifdef __WIIU__
+void wiiu_cdr_dump(const char *tag) {
+	{
+		extern unsigned int wiiu_cdr0_reads, wiiu_cd_r2reads,
+			wiiu_cd_r2_empty, wiiu_cd_req_busy, wiiu_cd_dma3_n,
+			wiiu_cd_dma3_last;
+		SysPrintf("[cdrdump %s] irqstat=%02x irqmask=%02x irq1pend=%02x "
+			  "cmdprog=%04x drive=%02x statp=%02x reading=%u "
+			  "istat=%04x imask=%04x ctrl=%02x mode=%02x rdnoirq=%u "
+			  "fifo=%u/%u rdpoll=%u sectrd=%u r2=%u/%u reqbusy=%u "
+			  "dma3=%u last=%08x\n",
+			  tag ? tag : "", cdr.IrqStat, cdr.IrqMask, cdr.Irq1Pending,
+			  cdr.CmdInProgress, cdr.DriveState, cdr.StatP, cdr.Reading,
+			  psxHu32(0x1070), psxHu32(0x1074), cdr.Ctrl, cdr.Mode,
+			  wiiu_cdread_noirq, cdr.FifoOffset, cdr.FifoSize,
+			  wiiu_cdr0_reads, cdr.sectorsRead, wiiu_cd_r2reads,
+			  wiiu_cd_r2_empty, wiiu_cd_req_busy, wiiu_cd_dma3_n,
+			  wiiu_cd_dma3_last);
+		{
+			extern unsigned int wiiu_cd_ring[32], wiiu_cd_ring_i;
+			extern unsigned int wiiu_io_r8[8], wiiu_io_r16[8],
+				wiiu_io_r32[8], wiiu_io_spu_last, wiiu_io_rcnt_last;
+			int i, start = wiiu_cd_ring_i > 32 ? wiiu_cd_ring_i - 32 : 0;
+			for (i = start; i < (int)wiiu_cd_ring_i; i++)
+				SysPrintf("[cdring %s] %02d: %08x\n",
+					  tag ? tag : "", i, wiiu_cd_ring[i & 31]);
+			SysPrintf("[iopoll %s] r8=%u,%u,%u,%u,%u,%u,%u,%u "
+				  "r16=%u,%u,%u,%u,%u,%u,%u,%u "
+				  "r32=%u,%u,%u,%u,%u,%u,%u,%u spulast=%04x rcntlast=%04x\n",
+				  tag ? tag : "",
+				  wiiu_io_r8[0], wiiu_io_r8[1], wiiu_io_r8[2], wiiu_io_r8[3],
+				  wiiu_io_r8[4], wiiu_io_r8[5], wiiu_io_r8[6], wiiu_io_r8[7],
+				  wiiu_io_r16[0], wiiu_io_r16[1], wiiu_io_r16[2], wiiu_io_r16[3],
+				  wiiu_io_r16[4], wiiu_io_r16[5], wiiu_io_r16[6], wiiu_io_r16[7],
+				  wiiu_io_r32[0], wiiu_io_r32[1], wiiu_io_r32[2], wiiu_io_r32[3],
+				  wiiu_io_r32[4], wiiu_io_r32[5], wiiu_io_r32[6], wiiu_io_r32[7],
+				  wiiu_io_spu_last, wiiu_io_rcnt_last);
+			{
+				extern unsigned int wiiu_io_rcnt_pc, wiiu_io_spu_pc,
+					wiiu_io_istat_pc, wiiu_io_gpustat_pc;
+				SysPrintf("[iopc %s] rcnt=%08x spu=%08x istat=%08x gstat=%08x\n",
+					  tag ? tag : "", wiiu_io_rcnt_pc, wiiu_io_spu_pc,
+					  wiiu_io_istat_pc, wiiu_io_gpustat_pc);
+			}
+			{
+				extern unsigned int wiiu_cd_cdrdma_set, wiiu_cd_cdrdma_fire,
+					wiiu_cd_cdrdma_ovr, wiiu_cd_cdrdma_skip;
+				SysPrintf("[cdrdma %s] set=%u fire=%u ovr=%u skip=%u "
+					  "chcr3=%08x dicr=%08x\n", tag ? tag : "",
+					  wiiu_cd_cdrdma_set, wiiu_cd_cdrdma_fire,
+					  wiiu_cd_cdrdma_ovr, wiiu_cd_cdrdma_skip,
+					  SWAP32(HW_DMA3_CHCR), SWAP32(HW_DMA_ICR));
+			}
+			{
+				extern u32 wiiu_dma4_ev[], wiiu_spu_ev[];
+				extern unsigned int wiiu_dma4_evi, wiiu_spu_evi;
+				unsigned int i;
+				unsigned int start = wiiu_dma4_evi > 128 ? wiiu_dma4_evi - 128 : 0;
+				for (i = start; i < wiiu_dma4_evi; i++) {
+					u32 *e = &wiiu_dma4_ev[(i % 128) * 3];
+					SysPrintf("[dma4ev %s] %03u: pc=%08x k=%u a=%04x v=%08x\n",
+						  tag ? tag : "", i, e[0], e[1] >> 28,
+						  e[1] & 0xffff, e[2]);
+				}
+				start = wiiu_spu_evi > 64 ? wiiu_spu_evi - 64 : 0;
+				for (i = start; i < wiiu_spu_evi; i++) {
+					u32 *e = &wiiu_spu_ev[(i % 64) * 3];
+					SysPrintf("[spuev %s] %03u: pc=%08x k=%u a=%04x v=%08x\n",
+						  tag ? tag : "", i, e[0], e[1] >> 28,
+						  e[1] & 0xffff, e[2]);
+				}
+				SysPrintf("[dma4ev %s] madr=%08x bcr=%08x chcr=%08x dpcr=%08x dicr=%08x\n",
+					  tag ? tag : "", SWAP32(HW_DMA4_MADR), SWAP32(HW_DMA4_BCR),
+					  SWAP32(HW_DMA4_CHCR), SWAP32(HW_DMA_PCR), SWAP32(HW_DMA_ICR));
+			}
+		}
+	}
+	{
+		extern unsigned int wiiu_irq_fire[24];
+		SysPrintf("[cdrdump %s] cycle=%u nextint=%u intr=%08x "
+			  "ev_cdr=%u(%d) ev_cdread=%u(%d)\n",
+			  tag ? tag : "", psxRegs.cycle, next_interupt, psxRegs.interrupt,
+			  event_cycles[PSXINT_CDR], (int)(event_cycles[PSXINT_CDR]-psxRegs.cycle),
+			  event_cycles[PSXINT_CDREAD], (int)(event_cycles[PSXINT_CDREAD]-psxRegs.cycle));
+		SysPrintf("[cdrdump %s] ev_gdma=%u(%d) ev_otc=%u(%d) ev_cdrdma=%u(%d) "
+			  "ev_spudma=%u(%d) fire gdma=%u otc=%u cdrdma=%u spudma=%u\n",
+			  tag ? tag : "",
+			  event_cycles[PSXINT_GPUDMA],
+			  (int)(event_cycles[PSXINT_GPUDMA]-psxRegs.cycle),
+			  event_cycles[PSXINT_GPUOTCDMA],
+			  (int)(event_cycles[PSXINT_GPUOTCDMA]-psxRegs.cycle),
+			  event_cycles[PSXINT_CDRDMA],
+			  (int)(event_cycles[PSXINT_CDRDMA]-psxRegs.cycle),
+			  event_cycles[PSXINT_SPUDMA],
+			  (int)(event_cycles[PSXINT_SPUDMA]-psxRegs.cycle),
+			  wiiu_irq_fire[PSXINT_GPUDMA], wiiu_irq_fire[PSXINT_GPUOTCDMA],
+			  wiiu_irq_fire[PSXINT_CDRDMA], wiiu_irq_fire[PSXINT_SPUDMA]);
+		SysPrintf("[cdrdump %s] pc=%08x istat=%04x imask=%04x "
+			  "sr=%08x cause=%08x\n",
+			  tag ? tag : "", psxRegs.pc,
+			  psxHu16(0x1070), psxHu16(0x1074),
+			  psxRegs.CP0.n.SR, psxRegs.CP0.n.Cause);
+		SysPrintf("[cdrdump %s] hits cdr=%u cdread=%u | irqtest cdr=%u cdread=%u\n",
+			  tag ? tag : "", wiiu_cdr_hits, wiiu_cdread_hits,
+			  wiiu_irq_fire[PSXINT_CDR], wiiu_irq_fire[PSXINT_CDREAD]);
+	}
+}
+#endif

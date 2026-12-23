@@ -1,0 +1,52 @@
+ifeq ($(strip $(DEVKITPRO)),)
+$(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/devkitPro")
+endif
+
+ifeq ($(strip $(DEVKITPPC)),)
+$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>/devkitPro/devkitPPC")
+endif
+
+include $(DEVKITPRO)/wut/share/wut_rules
+
+LIGHTNING_ROOT	?=	../lightning-wiiu
+
+OBJ_DIR		:=	obj/WiiU
+LIB_DIR		:=	lib
+
+SRCS	:=	\
+	blockcache.c \
+	constprop.c \
+	emitter.c \
+	interpreter.c \
+	lightrec.c \
+	memmanager.c \
+	optimizer.c \
+	regcache.c \
+	tlsf/tlsf.c
+
+OBJS	:=	$(addprefix $(OBJ_DIR)/,$(SRCS:.c=.o))
+
+INCLUDES	:=	-Iinclude -I$(LIGHTNING_ROOT)/include
+
+COMMON_FLAGS	:=	-g -O2 -w $(MACHDEP) -fvisibility=hidden -fpermissive
+DEFINES		:=	-D__WIIU__ -D__ppc__ -D__powerpc__ -D__BIG_ENDIAN__ -DBIG_ENDIAN -DWORDS_BIGENDIAN=1 -DCPU_IS_BIG_ENDIAN=1 -DPACKAGE_VERSION=\"1.3.2\" -DHAVE_LROUND -DLOG_LEVEL=0 -DNDEBUG
+CFLAGS		:=	$(COMMON_FLAGS) $(INCLUDES) $(DEFINES) -ffile-prefix-map=$(CURDIR)=deps/lightrec
+
+all: $(LIB_DIR)/liblightrecNoLog.a
+
+clean:
+	@echo Cleaning $(LIB_DIR) $(OBJ_DIR)
+	@rm -fr $(LIB_DIR) $(OBJ_DIR)
+
+$(LIB_DIR)/liblightrecNoLog.a: $(OBJS)
+	@echo Archiving $@
+	@-mkdir -p $(dir $@)
+	$(DEVKITPPC)/bin/powerpc-eabi-ar crs $@ $(OBJS)
+	@echo ----
+
+$(OBJ_DIR)/%.o: %.c
+	@echo Compiling $<
+	@-mkdir -p $(dir $@)
+	$(DEVKITPPC)/bin/powerpc-eabi-gcc $(CFLAGS) -c $< -o $@
+
+.PHONY: all clean

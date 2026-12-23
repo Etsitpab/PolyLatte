@@ -76,14 +76,18 @@ typedef struct {
 extern R3000Acpu *psxCpu;
 extern R3000Acpu psxInt;
 extern R3000Acpu psxIntDbg;
-#if defined(__x86_64__) || defined(__i386__) || defined(__sh__) || defined(__ppc__) || defined(HW_RVL) || defined(HW_DOL)
-extern R3000Acpu psxRec;
 extern R3000Acpu psxLightrec;
+
+#if defined(__x86_64__) || defined(__i386__) || defined(__sh__) || defined(__ppc__) || defined(HW_RVL) || defined(HW_DOL)
 #define PSXREC
 #endif
 
-typedef union {
 #if defined(HW_RVL) || defined(HW_DOL)
+extern R3000Acpu psxRec;
+#endif
+
+typedef union {
+#if defined(HW_RVL) || defined(HW_DOL) || defined(BIG_ENDIAN)
 	struct { u8 h3, h2, h, l; } b;
 	struct { s8 h3, h2, h, l; } sb;
 	struct { u16 h, l; } w;
@@ -347,6 +351,11 @@ void new_dyna_freeze(void *f, int mode);
 	psxRegs.intCycle[e].cycle = c; \
 	psxRegs.intCycle[e].sCycle = psxRegs.cycle; \
 	set_event_raw_abs(e, psxRegs.cycle + (c)) \
+} while (0)
+
+#define clear_event(e) do { \
+	psxRegs.interrupt &= ~(1 << (e)); \
+	event_cycles[e] = 0xffffffffu; \
 } while (0)
 
 

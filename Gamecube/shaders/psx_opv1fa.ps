@@ -1,0 +1,227 @@
+/*
+ * PolyLatte - PlayStation emulator for the Wii U
+ * Copyright (C) 2026 Etsitpab
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#version 450
+#extension GL_ARB_separate_shader_objects : require
+
+layout(location = 0) in vec4 v_col;
+layout(location = 1) in vec2 v_uv;
+layout(location = 2) flat in vec4 v_pm;
+layout(location = 3) in vec2 v_md;
+layout(location = 4) in vec2 v_pos;
+layout(location = 5)  in vec4 v_qe0a;
+layout(location = 6)  in vec4 v_qe0b;
+layout(location = 7)  in vec4 v_qe1a;
+layout(location = 8)  in vec4 v_qe1b;
+layout(location = 9)  in vec4 v_qe2a;
+layout(location = 10) in vec4 v_qe2b;
+layout(location = 11) in vec4 v_qe3a;
+layout(location = 12) in vec4 v_qe3b;
+layout(location = 13) in vec4 v_xf;
+layout(location = 14) in vec4 v_qs0;
+layout(location = 15) in vec4 v_qs1;
+
+layout(binding = 0) uniform usampler2D vram;
+layout(binding = 1) uniform sampler2D dstm;
+layout(binding = 2) uniform sampler2D fbm;
+layout(binding = 3) uniform sampler2D vovr;
+
+layout(location = 0) out vec4 fragColor;
+#ifdef FB16
+#define FB_OUT5(q) (vec3(q) * (1.0 / 31.0))
+#define FB_IN5(c)  uvec3(floor((c) * 31.0 + 0.5))
+#else
+#define FB_OUT5(q) (vec3(q) * (8.0 / 255.0))
+#define FB_IN5(c)  (uvec3(floor((c) * 255.0 + 0.5)) >> 3u)
+#endif
+layout(location = 1) out vec4 o_word;
+layout(location = 2) out vec4 o_mask;
+layout(binding = 4) uniform sampler2D mskp;
+vec4 mpack(uint w15) {
+    return vec4(float(w15 != 0u ? 2u : 1u) / 255.0);
+}
+
+vec4 o_pack(uint w) {
+    return vec4(float(w & 255u) / 255.0,
+                float((w >> 8u) & 255u) / 255.0, 1.0, 1.0);
+}
+
+int o_ysh(void) {
+    return int(round((1.0 - v_xf.w) * 256.0));
+}
+
+int plane_mask(void) {
+    int md = int(v_md.y + 0.5);
+    int hs = 1 << ((md >> 6) & 3);
+    if (hs <= 1)
+        return -1;
+    ivec2 hv = ivec2(hs, 1 << ((md >> 17) & 3));
+    ivec2 c = ivec2(v_pos);
+    ivec2 sp = clamp(ivec2(floor(v_pos * vec2(hv))),
+                     c * hv, c * hv + (hv - 1));
+    int m = int(texelFetch(mskp, ivec2(sp.x, sp.y + o_ysh() * hv.y), 0).r
+                * 255.0 + 0.5);
+    return m - 1;
+}
+
+int o_hs(void) {
+    return 1 << ((int(v_md.y + 0.5) >> 6) & 3);
+}
+int o_hsy(void) {
+    return 1 << ((int(v_md.y + 0.5) >> 17) & 3);
+}
+ivec2 o_hsv(void) { return ivec2(o_hs(), o_hsy()); }
+
+uvec3 dith5(uvec3 v8) {
+    int i = (int(v_pos.y) & 3) * 4 + (int(v_pos.x) & 3);
+    uint k = (i < 8) ? 9347975u : 5623345u;
+    int c = int((k >> uint((i & 7) * 3)) & 7u);
+    uvec3 r5 = v8 >> 3u;
+    return r5 + (uvec3(greaterThan(v8 & 7u, uvec3(c))) &
+                 uvec3(lessThan(r5, uvec3(31u))));
+}
+
+uint vfetch(ivec2 c) {
+    ivec2 hs = o_hsv();
+    ivec2 hc = ivec2((hs.x - 1) >> 1, hs.y >> 1);
+    int y1 = c.y + o_ysh();
+    if (y1 >= 0 && y1 < 512) {
+        vec4 o = texelFetch(vovr, ivec2(c.x, y1) * hs + hc, 0);
+        if (o.b >= 0.5)
+            return uint(o.r * 255.0 + 0.5) |
+                   (uint(o.g * 255.0 + 0.5) << 8u);
+    }
+    vec4 o2 = texelFetch(vovr,
+        ivec2(c.x, 512 + (c.y & 511)) * hs + hc, 0);
+    if (o2.b >= 0.5)
+        return uint(o2.r * 255.0 + 0.5) |
+               (uint(o2.g * 255.0 + 0.5) << 8u);
+    return texelFetch(vram, c, 0).r;
+}
+
+uint fetch(uint x, uint y) {
+    return vfetch(ivec2(int(x), int(y)));
+}
+
+uint fetch_lin(uint x, uint y) {
+    return vfetch(ivec2(int(x & 1023u), int(y & 511u)));
+}
+
+int flr16(int x) {
+    return x >= 0 ? x >> 16 : -((-x + 65535) >> 16);
+}
+
+int idivTN(int n, int d) {
+    int an = n < 0 ? -n : n;
+    int q = int(float(an) / float(d));
+    int r = an - q * d;
+    int k = int(float(r) / float(d));
+    q += k; r -= k * d;
+    if (r >= d) { q++; r -= d; }
+    if (r >= d) { q++; r -= d; }
+    if (r >= d) { q++; r -= d; }
+    if (r < 0)  { q--; r += d; }
+    if (r < 0)  { q--; r += d; }
+    if (r < 0)  { q--; r += d; }
+    return n < 0 ? -q : q;
+}
+
+#define WALK_EDGE(a, b, s)                                             \
+    {                                                                  \
+        int yp = int((a).y);                                           \
+        int y0 = (yp >> 12) - 2048;                                    \
+        int y1 = (yp & 4095) - 2048;                                   \
+        int wsp = wyr - y0;                                            \
+        if (wsp >= 0 && wsp < y1 - y0) {                               \
+            int wxe = int((a).x) * 65536 +                             \
+                      wsp * (int((a).z) * 256 + int((a).w));            \
+            ivec2 wue = ivec2(int((b).x) + wsp * int((b).z),           \
+                              int((b).y) + wsp * int((b).w));          \
+            if (wxe < wxl) { wxl = wxe; wuvl = wue; wsl = s;           \
+                             wspl = wsp; wdyl = y1 - y0; }             \
+
+void main() {
+    uint mode = 35u;
+    int dstb = 0;
+    uint blw  = uint(v_md.y + 0.5);
+    uint bl   = blw & 15u;
+    vec2 tuv = v_uv * 256.0;
+#ifdef V1_BAND
+    {
+        float g_hs = float(o_hs());
+        vec4 qa = v_qe0a;
+        vec2 qb = v_qe0b.xy;
+        float bx = v_pos.x - 0.5 / g_hs;
+        float bw = qa.y - qa.x;
+        float bt = abs(bw) > 1e-4 ? clamp((bx - qa.x) / bw, 0.0, 1.0)
+                                  : 0.0;
+        tuv = vec2(mix(qa.z, qa.w, bt), mix(qb.x, qb.y, bt)) + 0.5;
+    }
+#else
+    if (o_hs() > 1 || o_hsy() > 1) {
+        if ((blw & 4096u) != 0u) tuv.x = -floor(-tuv.x);
+        if ((blw & 8192u) != 0u) tuv.y = -floor(-tuv.y);
+    }
+#endif
+    uvec2 uv  = uvec2(ivec2(tuv));
+    uvec2 pg  = uvec2(ivec2(v_pm.xy));
+    uvec2 cl  = uvec2(ivec2(v_pm.zw));
+    uint smk  = (blw >> 4) & 1u;
+    uint w = fetch_lin(pg.x + (uv.x >> 2), pg.y + uv.y);
+    uint idx = (w >> ((uv.x & 3u) * 4u)) & 0xfu;
+    uint raw = fetch_lin(cl.x + idx, cl.y);
+    if (raw == 0u) discard;
+    float stp = (raw & 0x8000u) != 0u ? 1.0 : 0.0;
+    uvec3 t5 = uvec3(raw & 0x1fu, (raw >> 5u) & 0x1fu,
+                     (raw >> 10u) & 0x1fu);
+    vec3 vc = v_col.rgb;
+    uvec3 mc = ((blw & 1024u) != 0u)
+             ? uvec3(vc * 255.0 + 0.001)
+             : uvec3(floor(vc * 255.0 + 0.5));
+    uvec3 F8 = min((t5 * mc) >> 4u, uvec3(255u));
+    uvec3 B5 = uvec3(0u);
+#ifndef OP_NODSTB
+    if (mode >= 32u) {
+        mode -= 32u; dstb = 1;
+        int ysh = int(round((1.0 - v_xf.w) * (512.0 * 0.5)));
+        B5 = FB_IN5(texelFetch(fbm,
+            ivec2(v_pos * vec2(o_hsv())) +
+            ivec2(0, ysh * o_hsy()), 0).rgb);
+    }
+#endif
+    uvec3 m5 = ((blw & 256u) != 0u) ? dith5(F8) : (F8 >> 3u);
+    if (dstb != 0) {
+        if (raw == 0u) discard;
+        uvec3 R5;
+        if ((blw & 256u) != 0u) {
+            uvec3 B8 = B5 << 3u;
+            uvec3 R8 = F8;
+            if (stp > 0.5) {
+                if (bl == 1u)      R8 = (B8 >> 1u) + (F8 >> 1u);
+                else if (bl == 2u) R8 = min(B8 + F8, uvec3(255u));
+                else if (bl == 4u) R8 = min(B8 + (F8 >> 2u),
+                                            uvec3(255u));
+                else               R8 = B8 - min(B8, F8);
+            }
+            R5 = dith5(R8);
+        } else {
+            R5 = m5;
+            if (stp > 0.5) {
+                if (bl == 1u)      R5 = (B5 >> 1u) + (m5 >> 1u);
+                else if (bl == 2u) R5 = min(B5 + m5, uvec3(31u));
+                else if (bl == 3u) R5 = B5 - min(B5, m5);
+                else if (bl == 5u) R5 = B5 - min(B5, m5);
+                else if (bl == 4u) R5 = min(B5 + (m5 >> 2u),
+                                            uvec3(31u));
+            }
+        }
+        o_word = o_pack(R5.r | (R5.g << 5u) | (R5.b << 10u)
+                        | ((uint(stp > 0.5 ? 1.0 : 0.0) | smk)
+                           << 15u));
+        fragColor = vec4(FB_OUT5(R5), 1.0);
+        o_mask = mpack(uint(stp > 0.5 ? 1.0 : 0.0) | smk);
+        return;
+    }
+}

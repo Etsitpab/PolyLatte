@@ -1,0 +1,46 @@
+ifeq ($(strip $(DEVKITPRO)),)
+$(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/devkitPro")
+endif
+
+ifeq ($(strip $(DEVKITPPC)),)
+$(error "Please set DEVKITPPC in your environment. export DEVKITPPC=<path to>/devkitPro/devkitPPC")
+endif
+
+include $(DEVKITPRO)/wut/share/wut_rules
+
+OBJ_DIR		:=	obj/WiiU
+LIB_DIR		:=	lib
+
+CHDR_SRCS	:=	$(wildcard src/libchdr_*.c)
+LZMA_SRCS	:=	$(wildcard deps/lzma-19.00/*.c)
+ZSTD_SRCS	:=	$(wildcard deps/zstd-1.5.6/lib/common/*.c) \
+			$(wildcard deps/zstd-1.5.6/lib/decompress/*.c)
+SRCS		:=	$(CHDR_SRCS) $(LZMA_SRCS) $(ZSTD_SRCS)
+OBJS		:=	$(addprefix $(OBJ_DIR)/,$(SRCS:.c=.o))
+
+INCLUDES	:=	-Iinclude -Ideps/zstd-1.5.6/lib -Ideps/zstd-1.5.6/lib/common
+DEFINES		:=	-D__WIIU__ -D__ppc__ -D__powerpc__ -D__BIG_ENDIAN__ -DBIG_ENDIAN \
+			-DWORDS_BIGENDIAN=1 -DCPU_IS_BIG_ENDIAN=1 -D_7ZIP_ST -DZSTD_DISABLE_ASM \
+			-DZSTD_MULTITHREAD=0 -DNDEBUG -D_GNU_SOURCE
+CFLAGS		:=	-g -O2 -w $(MACHDEP) -fvisibility=hidden -fpermissive $(INCLUDES) $(DEFINES) \
+			-ffile-prefix-map=$(CURDIR)=deps/libchdr
+
+all: $(LIB_DIR)/libchdr.a
+
+clean:
+	@echo Cleaning $(LIB_DIR) $(OBJ_DIR)
+	@rm -fr $(LIB_DIR) $(OBJ_DIR)
+
+$(LIB_DIR)/libchdr.a: $(OBJS)
+	@echo Archiving $@
+	@-mkdir -p $(dir $@)
+	@rm -f $@
+	$(DEVKITPPC)/bin/powerpc-eabi-ar crs $@ $(OBJS)
+	@echo ----
+
+$(OBJ_DIR)/%.o: %.c
+	@echo Compiling $<
+	@-mkdir -p $(dir $@)
+	$(DEVKITPPC)/bin/powerpc-eabi-gcc $(CFLAGS) -c $< -o $@
+
+.PHONY: all clean
